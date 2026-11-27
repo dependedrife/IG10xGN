@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         IG WebRTC Full Config Guard (1080p30 H264 108/102 L5.2 & 48kHz Stereo CBR Opus)
+// @name         IG WebRTC Full Config Guard (1080p30 H264 High L5.2 640034 & 48kHz Stereo CBR Opus)
 // @namespace    https://instagram.com/
-// @version      7.6.0
-// @description  Enforce scaleResolutionDownBy=1, maxFramerate=30, degradationPreference='maintain-framerate', H.264 PTs 108/102 (L5.2), and 48kHz stereo CBR Opus across all local/remote and inbound/outbound flows
+// @version      7.7.0
+// @description  Full CFG guard using H.264 High Profile Level 5.2 (640034) on PTs 108/102, scaleResolutionDownBy=1, maxFramerate=30, degradationPreference='maintain-framerate', and 48kHz stereo CBR Opus across all local/remote and inbound/outbound flows
 // @match        https://www.instagram.com/*
 // @run-at       document-start
 // @grant        none
@@ -25,20 +25,27 @@
     videoFps: 30,
     scaleResolutionDownBy: 1,
     degradationPreference: 'maintain-framerate',
+    fallbackDegradationPreference: 'maintain-framerate',
     videoMaxBitrateBps: 8000000, // 8 Mbps video sender cap
     videoMaxBitrateKbps: 8000,
     enforceTrackConstraints: true,
     senderGuardIntervalMs: 2000,
 
-    // H.264 SDP Payload & Format Parameters (PTs 108 & 102 only)
+    // H.264 High Profile SDP Payload & Format Parameters (PTs 108 & 102 only)
     h264Pts: ['108', '102'],
     preferredH264Pt: '108',
     fallbackH264Pt: '102',
     h264ClockRate: '90000',
-    h264Level52ProfileId: '42e034', // Constrained Baseline Level 5.2 (0x34)
+    h264HighProfileId: '640034', // High Profile (0x64 = 100) + Level 5.2 (0x34 = 52)
+    h264Level52Hex: '34',
+    h264PacketizationMode: '1',
+    h264LevelAsymmetryAllowed: '1',
     h264MaxBr: '8000', // ~8 Mbps in RFC 6184 max-br units (1000 bps)
     h264MaxMbps: '244800', // 1080p30 macroblocks/sec (8160 * 30)
     h264MaxFs: '8160', // 1920x1080 in 16x16 macroblocks
+    stripNonTargetVideoCodecs: true,
+    stripNonTargetVideoRtx: true,
+    stripNonTargetVideoRtcpFb: true,
 
     // Opus Audio Capture, Sender & SDP Parameters (Strict 48kHz Stereo CBR, DTX/FEC Off)
     opusPt: '111',
@@ -84,8 +91,6 @@
     if (dir === 'inactive') return 'inactive';
     if (dir === 'sendrecv') return 'bidirectional';
 
-    // Local sendonly => outbound; Local recvonly => inbound
-    // Remote sendonly => remote sends to us => inbound; Remote recvonly => remote receives from us => outbound
     if (source === 'local') {
       return dir === 'sendonly' ? 'outbound' : 'inbound';
     }
@@ -124,15 +129,10 @@
     return `${head}${next.join(';')}`;
   }
 
-  function applyHighH264Fmtp(line) {
-    const pm = line.match(/profile-level-id=([0-9a-fA-F]{6})/i);
-    const nextLevel = pm
-      ? (pm[1].toLowerCase() === '42e01f'
-          ? CFG.h264Level52ProfileId
-          : `${pm[1].slice(0, 4)}34`)
-      : CFG.h264Level52ProfileId;
-
-    let next = upsertFmtp(line, 'profile-level-id', nextLevel);
+  function applyHighProfileFmtp(line) {
+    let next = upsertFmtp(line, 'profile-level-id', CFG.h264HighProfileId);
+    next = upsertFmtp(next, 'packetization-mode', CFG.h264PacketizationMode);
+    next = upsertFmtp(next, 'level-asymmetry-allowed', CFG.h264LevelAsymmetryAllowed);
     next = upsertFmtp(next, 'max-br', CFG.h264MaxBr);
     next = upsertFmtp(next, 'max-mbps', CFG.h264MaxMbps);
     next = upsertFmtp(next, 'max-fs', CFG.h264MaxFs);
@@ -145,7 +145,9 @@
     const head = tokens.slice(0, 3);
     const pts = tokens.slice(3);
     const allowedSet = new Set(allowedPts);
-    const filtered = pts.filter((pt) => allowedSet.has(pt));
+    const filtered = CFG.stripNonTargetVideoCodecs
+      ? pts.filter((pt) => allowedSet.has(pt))
+      : pts;
     const finalPts = filtered.length ? filtered : pts;
 
     const ordered = [];
@@ -187,10 +189,12 @@
     }
 
     const rtxToDrop = new Set();
-    for (const line of block) {
-      const rm = line.match(/^a=fmtp:(\d+)\s+apt=(\d+)/i);
-      if (rm && isVideo && !allowedH264.has(rm[2])) {
-        rtxToDrop.add(rm[1]);
+    if (CFG.stripNonTargetVideoRtx && isVideo) {
+      for (const line of block) {
+        const rm = line.match(/^a=fmtp:(\d+)\s+apt=(\d+)/i);
+        if (rm && !allowedH264.has(rm[2])) {
+          rtxToDrop.add(rm[1]);
+        }
       }
     }
 
@@ -217,10 +221,9 @@
         const rtpmapMatch = line.match(/^a=rtpmap:(\d+)\s+([^/\s]+)/i);
         if (rtpmapMatch) {
           const pt = rtpmapMatch[1];
-          const codec = rtpmapMatch[2].toLowerCase();
           if (rtxToDrop.has(pt)) continue;
-          if (!allowedH264.has(pt)) continue;
-          if (codec === 'h264' || allowedH264.has(pt)) {
+          if (CFG.stripNonTargetVideoCodecs && !allowedH264.has(pt)) continue;
+          if (allowedH264.has(pt)) {
             out.push(`a=rtpmap:${pt} H264/${CFG.h264ClockRate}`);
             continue;
           }
@@ -229,14 +232,16 @@
         if (fmtpMatch) {
           const pt = fmtpMatch[1];
           if (rtxToDrop.has(pt)) continue;
-          if (!allowedH264.has(pt) && !activeVideoPts.has(pt)) continue;
+          if (CFG.stripNonTargetVideoCodecs && !allowedH264.has(pt) && !activeVideoPts.has(pt)) {
+            continue;
+          }
           if (allowedH264.has(pt)) {
-            out.push(applyHighH264Fmtp(line));
+            out.push(applyHighProfileFmtp(line));
             continue;
           }
         }
         const rtcpFbMatch = line.match(/^a=rtcp-fb:(\d+)\b/i);
-        if (rtcpFbMatch) {
+        if (CFG.stripNonTargetVideoRtcpFb && rtcpFbMatch) {
           const pt = rtcpFbMatch[1];
           if (pt !== '*' && (rtxToDrop.has(pt) || !allowedH264.has(pt))) continue;
         }
@@ -479,7 +484,19 @@
         });
 
         if (changed) {
-          await sender.setParameters(params);
+          try {
+            await sender.setParameters(params);
+          } catch (err) {
+            if (
+              sender.track.kind === 'video' &&
+              params.degradationPreference !== CFG.fallbackDegradationPreference
+            ) {
+              params.degradationPreference = CFG.fallbackDegradationPreference;
+              await sender.setParameters(params);
+            } else {
+              throw err;
+            }
+          }
         }
       } catch (err) {
         logWarn('setParameters warning:', err);
