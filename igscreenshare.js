@@ -25,8 +25,8 @@
     videoFps: 30,
     scaleResolutionDownBy: 1,
     degradationPreference: 'maintain-framerate',
-    videoMaxBitrateBps: 12000000, // 12 Mbps video sender cap
-    videoMaxBitrateKbps: 12000,
+    videoMaxBitrateBps: 8000000, // 8 Mbps video sender cap
+    videoMaxBitrateKbps: 8000,
     enforceTrackConstraints: true,
     senderGuardIntervalMs: 2000,
 
@@ -36,7 +36,7 @@
     fallbackH264Pt: '102',
     h264ClockRate: '90000',
     h264Level52ProfileId: '42e034', // Constrained Baseline Level 5.2 (0x34)
-    h264MaxBr: '12000', // ~12 Mbps in RFC 6184 max-br units (1000 bps)
+    h264MaxBr: '8000', // ~8 Mbps in RFC 6184 max-br units (1000 bps)
     h264MaxMbps: '244800', // 1080p30 macroblocks/sec (8160 * 30)
     h264MaxFs: '8160', // 1920x1080 in 16x16 macroblocks
 
