@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         IG WebRTC Full Config Guard (Raw H264 fmtp 42e034 1080p30 & 48kHz Stereo CBR Opus)
+// @name         IG WebRTC Full Config Guard (1920x1080 Canvas Pre-Processor, Raw H264 42e034 & 48kHz Stereo CBR Opus)
 // @namespace    https://instagram.com/
-// @version      7.11.0
-// @description  Apply raw H.264 fmtp parameters (42e034, packetization-mode=1, max-br=8000, max-mbps=244800, max-fs=8160) and 1080p30 sender/track guards alongside 48kHz stereo CBR Opus across all flows
+// @version      7.12.1
+// @description  Syntax-checked 1920x1080 canvas pre-processor for getDisplayMedia with ready-frame guard, raw H.264 fmtp (42e034), scaleResolutionDownBy=1, maintain-framerate, 8 Mbps video cap, and 48kHz stereo CBR Opus across all flows
 // @match        https://www.instagram.com/*
 // @run-at       document-start
 // @grant        none
@@ -19,11 +19,14 @@
     applyInbound: true,
     skipInactiveBlocks: true,
 
-    // Video Capture & Sender Encoding Parameters (1080p30)
+    // Video Capture, Canvas Pre-Processor & Sender Encoding Parameters
     videoWidth: 1920,
     videoHeight: 1080,
-    videoFps: 30,
-    videoContentHint: 'detail',
+    videoFps: 15,
+    videoContentHint: 'text',
+    canvasPreprocess: true,
+    canvasSmoothingEnabled: true,
+    canvasSmoothingQuality: 'high',
     scaleResolutionDownBy: 1,
     degradationPreference: 'maintain-framerate',
     videoMaxBitrateBps: 8000000, // 8 Mbps video sender cap
@@ -39,7 +42,7 @@
     h264ProfileLevelId: '42e034', // Constrained Baseline (42e0) Level 5.2 (34)
     h264PacketizationMode: '1',
     h264MaxBr: '8000', // ~8 Mbps in max-br units
-    h264MaxMbps: '244800', // 1080p30 macroblocks/sec (8160 * 30)
+    h264MaxMbps: '244800',
     h264MaxFs: '8160', // 1920x1080 in 16x16 macroblocks
     h264RawFmtp:
       'profile-level-id=42e034;packetization-mode=1;max-br=8000;max-mbps=244800;max-fs=8160',
@@ -414,7 +417,7 @@
         frameRate: { ideal: CFG.videoFps, max: CFG.videoFps },
       });
     } catch (err) {
-      logWarn('track.applyConstraints(1080p30) warning:', err);
+      logWarn('track.applyConstraints warning:', err);
     }
   }
 
@@ -424,6 +427,135 @@
       await enforceVideoTrack(track);
     }
     return stream;
+  }
+
+  function wrapDisplayStreamWithCanvas(sourceStream) {
+    if (!CFG.canvasPreprocess || typeof sourceStream?.getVideoTracks !== 'function') {
+      return sourceStream;
+    }
+    if (typeof document === 'undefined' || typeof HTMLCanvasElement === 'undefined') {
+      return sourceStream;
+    }
+
+    const videoTracks = sourceStream.getVideoTracks();
+    const srcVideoTrack = videoTracks[0];
+    if (!srcVideoTrack || typeof HTMLCanvasElement.prototype.captureStream !== 'function') {
+      return sourceStream;
+    }
+
+    try {
+      const videoEl = document.createElement('video');
+      videoEl.muted = true;
+      videoEl.playsInline = true;
+      videoEl.autoplay = true;
+      videoEl.srcObject = new MediaStream([srcVideoTrack]);
+
+      const canvas = document.createElement('canvas');
+      canvas.width = CFG.videoWidth;
+      canvas.height = CFG.videoHeight;
+
+      const ctx = canvas.getContext('2d', {
+        alpha: false,
+        desynchronized: true,
+      });
+      if (!ctx) return sourceStream;
+
+      ctx.imageSmoothingEnabled = Boolean(CFG.canvasSmoothingEnabled);
+      if ('imageSmoothingQuality' in ctx && CFG.canvasSmoothingQuality) {
+        ctx.imageSmoothingQuality = CFG.canvasSmoothingQuality;
+      }
+
+      // Fill initial black frame so captureStream immediately has a valid frame
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      const capturedStream = canvas.captureStream(CFG.videoFps);
+      const outStream = new MediaStream();
+      const capVideoTrack = capturedStream.getVideoTracks()[0];
+
+      if (capVideoTrack) {
+        outStream.addTrack(capVideoTrack);
+        if (typeof capVideoTrack.requestFrame === 'function') {
+          try {
+            capVideoTrack.requestFrame();
+          } catch (_) {}
+        }
+      }
+
+      for (const extraVt of videoTracks.slice(1)) {
+        try {
+          extraVt.stop();
+        } catch (_) {}
+      }
+      if (typeof sourceStream.getAudioTracks === 'function') {
+        for (const at of sourceStream.getAudioTracks()) {
+          outStream.addTrack(at);
+        }
+      }
+
+      let rafId = 0;
+      let stopped = false;
+
+      const paintOnce = () => {
+        if (stopped) return false;
+        if (videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+          ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+          if (capVideoTrack && typeof capVideoTrack.requestFrame === 'function') {
+            try {
+              capVideoTrack.requestFrame();
+            } catch (_) {}
+          }
+          return true;
+        }
+        return false;
+      };
+
+      const drawFrame = () => {
+        if (stopped) return;
+        paintOnce();
+        rafId = requestAnimationFrame(drawFrame);
+      };
+
+      videoEl.addEventListener(
+        'loadedmetadata',
+        () => {
+          videoEl.play().catch((err) => logWarn('canvas videoEl.play() warning:', err));
+          paintOnce();
+        },
+        { once: true }
+      );
+      videoEl.addEventListener('canplay', paintOnce, { once: true });
+      videoEl.play().catch(() => {});
+      rafId = requestAnimationFrame(drawFrame);
+
+      const cleanup = () => {
+        if (stopped) return;
+        stopped = true;
+        if (rafId) cancelAnimationFrame(rafId);
+        try {
+          videoEl.pause();
+          videoEl.srcObject = null;
+        } catch (_) {}
+        for (const t of outStream.getTracks()) {
+          try {
+            t.stop();
+          } catch (_) {}
+        }
+        try {
+          srcVideoTrack.stop();
+        } catch (_) {}
+      };
+
+      srcVideoTrack.addEventListener('ended', cleanup, { once: true });
+      for (const outVt of outStream.getVideoTracks()) {
+        outVt.addEventListener('ended', cleanup, { once: true });
+      }
+
+      return outStream;
+    } catch (err) {
+      logWarn('canvas pre-processor fallback to raw display stream:', err);
+      return sourceStream;
+    }
   }
 
   function patchMediaDevices() {
@@ -453,8 +585,9 @@
         if (next.audio !== false) {
           next.audio = normalizeAudioConstraint(next.audio ?? true);
         }
-        const stream = await origGDM(next);
-        return enforceVideoStream(stream);
+        const rawStream = await origGDM(next);
+        const processedStream = wrapDisplayStreamWithCanvas(rawStream);
+        return enforceVideoStream(processedStream);
       };
     }
   }
