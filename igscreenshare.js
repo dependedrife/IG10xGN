@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         IG WebRTC Maxed Opus & H264 SDP/Sender Override
+// @name         IG WebRTC 1080p30 High-Bitrate & Max-FPS Guard
 // @namespace    https://instagram.com/
-// @version      7.38.0
-// @description  One-shot SDP fmtp & bandwidth override for Opus (48kHz stereo/CBR/no-DTX) and H.264/video across local/remote flows
+// @version      7.39.0
+// @description  One-shot SDP fmtp & bandwidth override targeting 1080p30 sharpness, high bitrate, and maintain-framerate priority
 // @match        https://www.instagram.com/*
 // @run-at       document-start
 // @grant        none
@@ -23,34 +23,33 @@
     applyH264Fmtp: true,
     applyOpusFmtp: true,
 
-    // Scope control (unrestricted across local/remote & video/audio)
+    // Scope control (all local/remote & audio/video flows)
     requireScreenShareForOverrides: false,
     applyOutboundVideo: true,
     applyOutboundAudio: true,
 
-    // Capture & Sender Targets (ideal-only constraints, no min)
+    // 1080p30 High-Bitrate Sharpness & FPS Priority Targets
     videoWidth: 1920,
     videoHeight: 1080,
     videoFps: 30,
-    videoContentHint: 'maintain-framerate',
+    videoContentHint: 'detail',
     scaleResolutionDownBy: 1,
-    degradationPreference: 'maintain-resolution',
+    degradationPreference: 'maintain-framerate',
     videoMaxBitrateBps: 25_000_000,
     videoMaxBitrateKbps: 25_000,
-    videoStartBitrateKbps: 10_000,
-    videoMinBitrateKbps: 5_000,
-    h264MaxBr: 25_000, // units of 1,000 bps per RFC 6184
-    h264MaxMbps: 244_800, // ~1080p30 macroblocks/sec (8160 MB * 30 fps)
-    h264MaxFs: 8_160, // 1920x1080 / 256 macroblocks
+    videoStartBitrateKbps: 12_000,
+    videoMinBitrateKbps: 6_000,
+    h264MaxMbps: 244_800, // 1920x1080 @ 30 fps macroblocks/sec
+    h264MaxFs: 8_160, // 1920x1080 frame size in macroblocks
     enforceInitialTrackConstraints: true,
 
-    // Fallback disabled by default so nothing drops quality automatically
+    // Fallback disabled by default so nothing drops automatically
     enableLowFps720pFallback: false,
     lowFpsThreshold: 10,
     fallbackVideoWidth: 1280,
     fallbackVideoHeight: 720,
     fallbackVideoFps: 30,
-    fallbackScaleResolutionDownBy: 1,
+    fallbackScaleResolutionDownBy: 1.5,
     fallbackVideoMaxBitrateBps: 12_000_000,
     fallbackVideoMaxBitrateKbps: 12_000,
 
@@ -658,7 +657,10 @@
     if (origAddTrack) {
       pc.addTrack = (track, ...streams) => {
         const sender = origAddTrack(track, ...streams);
-        if (track?.kind === 'video' && (isScreenShareTrack(track) || !CFG.requireScreenShareForOverrides)) {
+        if (
+          track?.kind === 'video' &&
+          (isScreenShareTrack(track) || !CFG.requireScreenShareForOverrides)
+        ) {
           void applyTrackResolutionConstraints(
             track,
             CFG.videoWidth,
