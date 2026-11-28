@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         IG WebRTC Full Config Guard (1080p30 H264 High L5.2 640034 & 48kHz Stereo CBR Opus)
+// @name         IG WebRTC Full Config Guard (Raw H264 fmtp 42e034 1080p30 & 48kHz Stereo CBR Opus)
 // @namespace    https://instagram.com/
-// @version      7.7.0
-// @description  Full CFG guard using H.264 High Profile Level 5.2 (640034) on PTs 108/102, scaleResolutionDownBy=1, maxFramerate=30, degradationPreference='maintain-framerate', and 48kHz stereo CBR Opus across all local/remote and inbound/outbound flows
+// @version      7.11.0
+// @description  Apply raw H.264 fmtp parameters (42e034, packetization-mode=1, max-br=8000, max-mbps=244800, max-fs=8160) and 1080p30 sender/track guards alongside 48kHz stereo CBR Opus across all flows
 // @match        https://www.instagram.com/*
 // @run-at       document-start
 // @grant        none
@@ -19,33 +19,30 @@
     applyInbound: true,
     skipInactiveBlocks: true,
 
-    // Video Capture & Sender Encoding Parameters
+    // Video Capture & Sender Encoding Parameters (1080p30)
     videoWidth: 1920,
     videoHeight: 1080,
     videoFps: 30,
+    videoContentHint: 'detail',
     scaleResolutionDownBy: 1,
     degradationPreference: 'maintain-framerate',
-    fallbackDegradationPreference: 'maintain-framerate',
     videoMaxBitrateBps: 8000000, // 8 Mbps video sender cap
     videoMaxBitrateKbps: 8000,
     enforceTrackConstraints: true,
     senderGuardIntervalMs: 2000,
 
-    // H.264 High Profile SDP Payload & Format Parameters (PTs 108 & 102 only)
+    // H.264 Raw SDP & fmtp Parameters (PTs 108 & 102 only)
     h264Pts: ['108', '102'],
     preferredH264Pt: '108',
     fallbackH264Pt: '102',
     h264ClockRate: '90000',
-    h264HighProfileId: '640034', // High Profile (0x64 = 100) + Level 5.2 (0x34 = 52)
-    h264Level52Hex: '34',
+    h264ProfileLevelId: '42e034', // Constrained Baseline (42e0) Level 5.2 (34)
     h264PacketizationMode: '1',
-    h264LevelAsymmetryAllowed: '1',
-    h264MaxBr: '8000', // ~8 Mbps in RFC 6184 max-br units (1000 bps)
+    h264MaxBr: '8000', // ~8 Mbps in max-br units
     h264MaxMbps: '244800', // 1080p30 macroblocks/sec (8160 * 30)
     h264MaxFs: '8160', // 1920x1080 in 16x16 macroblocks
-    stripNonTargetVideoCodecs: true,
-    stripNonTargetVideoRtx: true,
-    stripNonTargetVideoRtcpFb: true,
+    h264RawFmtp:
+      'profile-level-id=42e034;packetization-mode=1;max-br=8000;max-mbps=244800;max-fs=8160',
 
     // Opus Audio Capture, Sender & SDP Parameters (Strict 48kHz Stereo CBR, DTX/FEC Off)
     opusPt: '111',
@@ -129,13 +126,32 @@
     return `${head}${next.join(';')}`;
   }
 
-  function applyHighProfileFmtp(line) {
-    let next = upsertFmtp(line, 'profile-level-id', CFG.h264HighProfileId);
-    next = upsertFmtp(next, 'packetization-mode', CFG.h264PacketizationMode);
-    next = upsertFmtp(next, 'level-asymmetry-allowed', CFG.h264LevelAsymmetryAllowed);
-    next = upsertFmtp(next, 'max-br', CFG.h264MaxBr);
-    next = upsertFmtp(next, 'max-mbps', CFG.h264MaxMbps);
-    next = upsertFmtp(next, 'max-fs', CFG.h264MaxFs);
+  function buildRawH264FmtpString() {
+    if (CFG.h264RawFmtp && typeof CFG.h264RawFmtp === 'string') {
+      return CFG.h264RawFmtp;
+    }
+    return [
+      `profile-level-id=${CFG.h264ProfileLevelId}`,
+      `packetization-mode=${CFG.h264PacketizationMode}`,
+      `max-br=${CFG.h264MaxBr}`,
+      `max-mbps=${CFG.h264MaxMbps}`,
+      `max-fs=${CFG.h264MaxFs}`,
+    ].join(';');
+  }
+
+  function applyRawH264Fmtp(line, pt) {
+    const rawParams = buildRawH264FmtpString()
+      .split(';')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    let next = `a=fmtp:${pt} ${line.replace(/^a=fmtp:\d+\s+/i, '')}`;
+    for (const param of rawParams) {
+      const eq = param.indexOf('=');
+      if (eq === -1) continue;
+      const k = param.slice(0, eq).trim();
+      const v = param.slice(eq + 1).trim();
+      next = upsertFmtp(next, k, v);
+    }
     return next;
   }
 
@@ -145,9 +161,7 @@
     const head = tokens.slice(0, 3);
     const pts = tokens.slice(3);
     const allowedSet = new Set(allowedPts);
-    const filtered = CFG.stripNonTargetVideoCodecs
-      ? pts.filter((pt) => allowedSet.has(pt))
-      : pts;
+    const filtered = pts.filter((pt) => allowedSet.has(pt));
     const finalPts = filtered.length ? filtered : pts;
 
     const ordered = [];
@@ -189,12 +203,18 @@
     }
 
     const rtxToDrop = new Set();
-    if (CFG.stripNonTargetVideoRtx && isVideo) {
-      for (const line of block) {
-        const rm = line.match(/^a=fmtp:(\d+)\s+apt=(\d+)/i);
-        if (rm && !allowedH264.has(rm[2])) {
-          rtxToDrop.add(rm[1]);
-        }
+    for (const line of block) {
+      const rm = line.match(/^a=fmtp:(\d+)\s+apt=(\d+)/i);
+      if (rm && isVideo && !allowedH264.has(rm[2])) {
+        rtxToDrop.add(rm[1]);
+      }
+    }
+
+    const videoPtsWithFmtp = new Set();
+    for (const line of block) {
+      const fm = line.match(/^a=fmtp:(\d+)\s+/i);
+      if (fm && isVideo && allowedH264.has(fm[1]) && !rtxToDrop.has(fm[1])) {
+        videoPtsWithFmtp.add(fm[1]);
       }
     }
 
@@ -221,10 +241,14 @@
         const rtpmapMatch = line.match(/^a=rtpmap:(\d+)\s+([^/\s]+)/i);
         if (rtpmapMatch) {
           const pt = rtpmapMatch[1];
+          const codec = rtpmapMatch[2].toLowerCase();
           if (rtxToDrop.has(pt)) continue;
-          if (CFG.stripNonTargetVideoCodecs && !allowedH264.has(pt)) continue;
-          if (allowedH264.has(pt)) {
+          if (!allowedH264.has(pt)) continue;
+          if (codec === 'h264' || allowedH264.has(pt)) {
             out.push(`a=rtpmap:${pt} H264/${CFG.h264ClockRate}`);
+            if (!videoPtsWithFmtp.has(pt)) {
+              out.push(`a=fmtp:${pt} ${buildRawH264FmtpString()}`);
+            }
             continue;
           }
         }
@@ -232,16 +256,14 @@
         if (fmtpMatch) {
           const pt = fmtpMatch[1];
           if (rtxToDrop.has(pt)) continue;
-          if (CFG.stripNonTargetVideoCodecs && !allowedH264.has(pt) && !activeVideoPts.has(pt)) {
-            continue;
-          }
+          if (!allowedH264.has(pt) && !activeVideoPts.has(pt)) continue;
           if (allowedH264.has(pt)) {
-            out.push(applyHighProfileFmtp(line));
+            out.push(applyRawH264Fmtp(line, pt));
             continue;
           }
         }
         const rtcpFbMatch = line.match(/^a=rtcp-fb:(\d+)\b/i);
-        if (CFG.stripNonTargetVideoRtcpFb && rtcpFbMatch) {
+        if (rtcpFbMatch) {
           const pt = rtcpFbMatch[1];
           if (pt !== '*' && (rtxToDrop.has(pt) || !allowedH264.has(pt))) continue;
         }
@@ -369,9 +391,20 @@
     };
   }
 
-  async function enforce30FpsTrack(track) {
-    if (!CFG.enforceTrackConstraints) return;
-    if (!track || track.kind !== 'video' || typeof track.applyConstraints !== 'function') {
+  async function enforceVideoTrack(track) {
+    if (!track || track.kind !== 'video') return;
+
+    if (CFG.videoContentHint && 'contentHint' in track) {
+      try {
+        if (track.contentHint !== CFG.videoContentHint) {
+          track.contentHint = CFG.videoContentHint;
+        }
+      } catch (err) {
+        logWarn('track.contentHint warning:', err);
+      }
+    }
+
+    if (!CFG.enforceTrackConstraints || typeof track.applyConstraints !== 'function') {
       return;
     }
     try {
@@ -385,10 +418,10 @@
     }
   }
 
-  async function enforce30FpsStream(stream) {
+  async function enforceVideoStream(stream) {
     if (!stream || typeof stream.getVideoTracks !== 'function') return stream;
     for (const track of stream.getVideoTracks()) {
-      await enforce30FpsTrack(track);
+      await enforceVideoTrack(track);
     }
     return stream;
   }
@@ -408,7 +441,7 @@
           next.audio = normalizeAudioConstraint(next.audio);
         }
         const stream = await origGUM(next);
-        return enforce30FpsStream(stream);
+        return enforceVideoStream(stream);
       };
     }
 
@@ -421,7 +454,7 @@
           next.audio = normalizeAudioConstraint(next.audio ?? true);
         }
         const stream = await origGDM(next);
-        return enforce30FpsStream(stream);
+        return enforceVideoStream(stream);
       };
     }
   }
@@ -442,7 +475,7 @@
       }
 
       if (sender.track.kind === 'video') {
-        await enforce30FpsTrack(sender.track);
+        await enforceVideoTrack(sender.track);
       }
 
       try {
@@ -484,19 +517,7 @@
         });
 
         if (changed) {
-          try {
-            await sender.setParameters(params);
-          } catch (err) {
-            if (
-              sender.track.kind === 'video' &&
-              params.degradationPreference !== CFG.fallbackDegradationPreference
-            ) {
-              params.degradationPreference = CFG.fallbackDegradationPreference;
-              await sender.setParameters(params);
-            } else {
-              throw err;
-            }
-          }
+          await sender.setParameters(params);
         }
       } catch (err) {
         logWarn('setParameters warning:', err);
