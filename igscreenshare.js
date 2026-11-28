@@ -1,743 +1,683 @@
 // ==UserScript==
-// @name         IG WebRTC Full Config Guard (1920x1080 Canvas Pre-Processor, Raw H264 42e034 & 48kHz Stereo CBR Opus)
+// @name         IG WebRTC Maxed Opus & H264 SDP/Sender Override
 // @namespace    https://instagram.com/
-// @version      7.12.1
-// @description  Syntax-checked 1920x1080 canvas pre-processor for getDisplayMedia with ready-frame guard, raw H.264 fmtp (42e034), scaleResolutionDownBy=1, maintain-framerate, 8 Mbps video cap, and 48kHz stereo CBR Opus across all flows
+// @version      7.38.0
+// @description  One-shot SDP fmtp & bandwidth override for Opus (48kHz stereo/CBR/no-DTX) and H.264/video across local/remote flows
 // @match        https://www.instagram.com/*
 // @run-at       document-start
 // @grant        none
 // ==/UserScript==
 
-(function () {
+(() => {
   'use strict';
 
-  const CFG = {
-    // Flow Scope Switches (All Enabled)
-    applyLocal: true,
-    applyRemote: true,
-    applyOutbound: true,
-    applyInbound: true,
-    skipInactiveBlocks: true,
+  const CFG = Object.freeze({
+    // SDP Munging Controls (one-shot at setLocalDescription / setRemoteDescription)
+    enableSdpMunge: true,
+    mungeLocalOffer: true,
+    mungeLocalAnswer: true,
+    mungeRemoteOffer: true,
+    mungeRemoteAnswer: true,
+    applyBandwidthLines: true,
+    applyVideoFmtp: true,
+    applyH264Fmtp: true,
+    applyOpusFmtp: true,
 
-    // Video Capture, Canvas Pre-Processor & Sender Encoding Parameters
+    // Scope control (unrestricted across local/remote & video/audio)
+    requireScreenShareForOverrides: false,
+    applyOutboundVideo: true,
+    applyOutboundAudio: true,
+
+    // Capture & Sender Targets (ideal-only constraints, no min)
     videoWidth: 1920,
     videoHeight: 1080,
-    videoFps: 15,
-    videoContentHint: 'text',
-    canvasPreprocess: true,
-    canvasSmoothingEnabled: true,
-    canvasSmoothingQuality: 'high',
+    videoFps: 30,
+    videoContentHint: 'detail',
     scaleResolutionDownBy: 1,
-    degradationPreference: 'maintain-framerate',
-    videoMaxBitrateBps: 8000000, // 8 Mbps video sender cap
-    videoMaxBitrateKbps: 8000,
-    enforceTrackConstraints: true,
-    senderGuardIntervalMs: 2000,
+    degradationPreference: 'balanced',
+    videoMaxBitrateBps: 25_000_000,
+    videoMaxBitrateKbps: 25_000,
+    videoStartBitrateKbps: 10_000,
+    videoMinBitrateKbps: 5_000,
+    h264MaxBr: 25_000, // units of 1,000 bps per RFC 6184
+    h264MaxMbps: 244_800, // ~1080p30 macroblocks/sec (8160 MB * 30 fps)
+    h264MaxFs: 8_160, // 1920x1080 / 256 macroblocks
+    enforceInitialTrackConstraints: true,
 
-    // H.264 Raw SDP & fmtp Parameters (PTs 108 & 102 only)
-    h264Pts: ['108', '102'],
-    preferredH264Pt: '108',
-    fallbackH264Pt: '102',
-    h264ClockRate: '90000',
-    h264ProfileLevelId: '42e034', // Constrained Baseline (42e0) Level 5.2 (34)
-    h264PacketizationMode: '1',
-    h264MaxBr: '8000', // ~8 Mbps in max-br units
-    h264MaxMbps: '244800',
-    h264MaxFs: '8160', // 1920x1080 in 16x16 macroblocks
-    h264RawFmtp:
-      'profile-level-id=42e034;packetization-mode=1;max-br=8000;max-mbps=244800;max-fs=8160',
+    // Fallback disabled by default so nothing drops quality automatically
+    enableLowFps720pFallback: false,
+    lowFpsThreshold: 10,
+    fallbackVideoWidth: 1280,
+    fallbackVideoHeight: 720,
+    fallbackVideoFps: 30,
+    fallbackScaleResolutionDownBy: 1.5,
+    fallbackVideoMaxBitrateBps: 12_000_000,
+    fallbackVideoMaxBitrateKbps: 12_000,
 
-    // Opus Audio Capture, Sender & SDP Parameters (Strict 48kHz Stereo CBR, DTX/FEC Off)
-    opusPt: '111',
-    opusSampleRate: '48000',
-    opusChannels: '2',
-    opusMinPtime: '10',
-    opusPtime: '20',
+    // Opus Audio Targets (48 kHz, stereo, CBR, no DTX, 510 kbps)
+    opusCodecName: 'opus',
+    opusSampleRateIdeal: 48_000,
+    opusChannelsIdeal: 2,
     opusStereo: '1',
     opusSpropStereo: '1',
     opusCbr: '1',
     opusUseDtx: '0',
     opusUseInbandFec: '0',
-    audioMaxBitrateBps: 510000, // 510 kbps max for audio
+    audioMaxBitrateBps: 510_000,
     audioMaxBitrateKbps: 510,
-    audioSampleRateIdeal: 48000,
-    audioChannelsIdeal: 2,
 
-    // Logging & Debug Exposure
-    debugLogging: true,
-    exposePeersGlobal: true,
-  };
+    // Debug
+    debugLogging: false,
+    exposePeersGlobal: false,
+  });
 
   const peers = new Set();
+  const activeScreenTrackIds = new Set();
+  const constrainedTracks = new WeakSet();
+  const appliedSenders = new WeakSet();
+  const peerQueues = new WeakMap();
+  const peerFallbackDone = new WeakMap();
+
   if (CFG.exposePeersGlobal) {
     window.__IG_PEERS__ = peers;
   }
 
-  function logWarn(...args) {
+  const logInfo = (...args) => {
+    if (CFG.debugLogging) {
+      console.info('[IG-WebRTC]', ...args);
+    }
+  };
+
+  const logWarn = (...args) => {
     if (CFG.debugLogging) {
       console.warn('[IG-WebRTC]', ...args);
     }
-  }
+  };
 
-  function classifyDirection(block, source /* 'local' | 'remote' */) {
-    let dir = 'sendrecv';
-    for (const line of block) {
-      const m = line.match(/^a=(sendonly|recvonly|sendrecv|inactive)\b/i);
-      if (m) {
-        dir = m[1].toLowerCase();
-        break;
-      }
-    }
-    if (dir === 'inactive') return 'inactive';
-    if (dir === 'sendrecv') return 'bidirectional';
-
-    if (source === 'local') {
-      return dir === 'sendonly' ? 'outbound' : 'inbound';
-    }
-    return dir === 'sendonly' ? 'inbound' : 'outbound';
-  }
-
-  function shouldTouch(source, flow) {
-    if (CFG.skipInactiveBlocks && flow === 'inactive') return false;
-    if (source === 'local' && !CFG.applyLocal) return false;
-    if (source === 'remote' && !CFG.applyRemote) return false;
-    if (flow === 'outbound') return CFG.applyOutbound;
-    if (flow === 'inbound') return CFG.applyInbound;
-    if (flow === 'bidirectional') return CFG.applyOutbound || CFG.applyInbound;
-    return false;
-  }
-
-  function upsertFmtp(line, key, value) {
-    const m = line.match(/^(a=fmtp:\d+\s+)(.*)$/);
-    if (!m) return line;
-    const head = m[1];
-    const parts = m[2]
-      .split(';')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    let found = false;
-    const next = parts.map((part) => {
-      const eq = part.indexOf('=');
-      const k = eq === -1 ? part : part.slice(0, eq).trim();
-      if (k.toLowerCase() === key.toLowerCase()) {
-        found = true;
-        return `${k}=${value}`;
-      }
-      return part;
-    });
-    if (!found) next.push(`${key}=${value}`);
-    return `${head}${next.join(';')}`;
-  }
-
-  function buildRawH264FmtpString() {
-    if (CFG.h264RawFmtp && typeof CFG.h264RawFmtp === 'string') {
-      return CFG.h264RawFmtp;
-    }
-    return [
-      `profile-level-id=${CFG.h264ProfileLevelId}`,
-      `packetization-mode=${CFG.h264PacketizationMode}`,
-      `max-br=${CFG.h264MaxBr}`,
-      `max-mbps=${CFG.h264MaxMbps}`,
-      `max-fs=${CFG.h264MaxFs}`,
-    ].join(';');
-  }
-
-  function applyRawH264Fmtp(line, pt) {
-    const rawParams = buildRawH264FmtpString()
-      .split(';')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    let next = `a=fmtp:${pt} ${line.replace(/^a=fmtp:\d+\s+/i, '')}`;
-    for (const param of rawParams) {
-      const eq = param.indexOf('=');
-      if (eq === -1) continue;
-      const k = param.slice(0, eq).trim();
-      const v = param.slice(eq + 1).trim();
-      next = upsertFmtp(next, k, v);
-    }
+  const enqueuePeerTask = (pc, fn) => {
+    const prev = peerQueues.get(pc) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(() => {
+        if (!pc || pc.connectionState === 'closed' || pc.signalingState === 'closed') {
+          return undefined;
+        }
+        return fn();
+      });
+    peerQueues.set(pc, next);
     return next;
-  }
+  };
 
-  function filterAndOrderVideoPts(mLine, allowedPts, preferredPt, fallbackPt) {
-    const tokens = mLine.trim().split(/\s+/);
-    if (tokens.length <= 3) return mLine;
-    const head = tokens.slice(0, 3);
-    const pts = tokens.slice(3);
-    const allowedSet = new Set(allowedPts);
-    const filtered = pts.filter((pt) => allowedSet.has(pt));
-    const finalPts = filtered.length ? filtered : pts;
-
-    const ordered = [];
-    if (preferredPt && finalPts.includes(preferredPt)) ordered.push(preferredPt);
-    if (fallbackPt && finalPts.includes(fallbackPt) && !ordered.includes(fallbackPt)) {
-      ordered.push(fallbackPt);
+  const isScreenShareTrack = (track) => {
+    if (!track || track.kind !== 'video') return false;
+    if (activeScreenTrackIds.has(track.id)) return true;
+    try {
+      const surface = track.getSettings?.()?.displaySurface;
+      if (surface) return true;
+    } catch {
+      // Ignore settings inspection errors
     }
-    for (const pt of finalPts) {
-      if (!ordered.includes(pt)) ordered.push(pt);
+    const label = (track.label || '').toLowerCase();
+    return /\b(screen|window|tab|monitor|display|entire screen|browser)\b/.test(label);
+  };
+
+  const registerScreenStream = (stream) => {
+    if (!stream?.getVideoTracks) return stream;
+    for (const track of stream.getVideoTracks()) {
+      activeScreenTrackIds.add(track.id);
+      track.addEventListener(
+        'ended',
+        () => {
+          activeScreenTrackIds.delete(track.id);
+        },
+        { once: true }
+      );
     }
-    return `${head.join(' ')} ${ordered.join(' ')}`;
-  }
+    return stream;
+  };
 
-  function reorderAudioPt(mLine, opusPt) {
-    const tokens = mLine.trim().split(/\s+/);
-    if (tokens.length <= 3) return mLine;
-    const head = tokens.slice(0, 3);
-    const pts = tokens.slice(3);
-    if (!pts.includes(opusPt)) return mLine;
-    return `${head.join(' ')} ${[opusPt, ...pts.filter((p) => p !== opusPt)].join(' ')}`;
-  }
-
-  function mungeBlock(block, source) {
-    if (!block.length) return block;
-    const mLine = block[0];
-    const isAudio = mLine.startsWith('m=audio ');
-    const isVideo = mLine.startsWith('m=video ');
-    if (!isAudio && !isVideo) return block;
-
-    const flow = classifyDirection(block, source);
-    if (!shouldTouch(source, flow)) return block;
-
-    const allowedH264 = new Set(CFG.h264Pts);
-    const opusPts = new Set([CFG.opusPt]);
-
-    for (const line of block) {
-      const am = line.match(/^a=rtpmap:(\d+)\s+opus\/\d+/i);
-      if (am) opusPts.add(am[1]);
+  const hasActiveScreenShareOnPeer = (pc) => {
+    if (!CFG.requireScreenShareForOverrides) return true;
+    try {
+      const hasScreenSender = Boolean(
+        pc?.getSenders?.().some(
+          (s) => s?.track && s.track.readyState !== 'ended' && isScreenShareTrack(s.track)
+        )
+      );
+      if (hasScreenSender) return true;
+    } catch {
+      // Fallback check below
     }
+    return activeScreenTrackIds.size > 0;
+  };
 
-    const rtxToDrop = new Set();
-    for (const line of block) {
-      const rm = line.match(/^a=fmtp:(\d+)\s+apt=(\d+)/i);
-      if (rm && isVideo && !allowedH264.has(rm[2])) {
-        rtxToDrop.add(rm[1]);
-      }
+  const stripMinBound = (constraintObj, fallbackIdeal) => {
+    if (constraintObj && typeof constraintObj === 'object') {
+      const { min: _ignoredMin, exact: _ignoredExact, ...rest } = constraintObj;
+      return {
+        ...rest,
+        ideal: rest.ideal ?? fallbackIdeal,
+      };
     }
+    return { ideal: fallbackIdeal };
+  };
 
-    const videoPtsWithFmtp = new Set();
-    for (const line of block) {
-      const fm = line.match(/^a=fmtp:(\d+)\s+/i);
-      if (fm && isVideo && allowedH264.has(fm[1]) && !rtxToDrop.has(fm[1])) {
-        videoPtsWithFmtp.add(fm[1]);
-      }
-    }
-
-    const activeVideoPts = new Set(
-      (isVideo ? mLine.trim().split(/\s+/).slice(3) : []).filter(
-        (pt) => allowedH264.has(pt) && !rtxToDrop.has(pt)
-      )
-    );
-
-    const out = [];
-    for (const line of block) {
-      if (isAudio && line.startsWith('m=audio ')) {
-        out.push(reorderAudioPt(line, CFG.opusPt));
-        continue;
-      }
-      if (isVideo && line.startsWith('m=video ')) {
-        out.push(
-          filterAndOrderVideoPts(line, CFG.h264Pts, CFG.preferredH264Pt, CFG.fallbackH264Pt)
-        );
-        continue;
-      }
-
-      if (isVideo) {
-        const rtpmapMatch = line.match(/^a=rtpmap:(\d+)\s+([^/\s]+)/i);
-        if (rtpmapMatch) {
-          const pt = rtpmapMatch[1];
-          const codec = rtpmapMatch[2].toLowerCase();
-          if (rtxToDrop.has(pt)) continue;
-          if (!allowedH264.has(pt)) continue;
-          if (codec === 'h264' || allowedH264.has(pt)) {
-            out.push(`a=rtpmap:${pt} H264/${CFG.h264ClockRate}`);
-            if (!videoPtsWithFmtp.has(pt)) {
-              out.push(`a=fmtp:${pt} ${buildRawH264FmtpString()}`);
-            }
-            continue;
-          }
-        }
-        const fmtpMatch = line.match(/^a=fmtp:(\d+)\s+/i);
-        if (fmtpMatch) {
-          const pt = fmtpMatch[1];
-          if (rtxToDrop.has(pt)) continue;
-          if (!allowedH264.has(pt) && !activeVideoPts.has(pt)) continue;
-          if (allowedH264.has(pt)) {
-            out.push(applyRawH264Fmtp(line, pt));
-            continue;
-          }
-        }
-        const rtcpFbMatch = line.match(/^a=rtcp-fb:(\d+)\b/i);
-        if (rtcpFbMatch) {
-          const pt = rtcpFbMatch[1];
-          if (pt !== '*' && (rtxToDrop.has(pt) || !allowedH264.has(pt))) continue;
-        }
-      }
-
-      if (isAudio) {
-        const amap = line.match(/^a=rtpmap:(\d+)\s+opus\/\d+(?:\/(\d+))?/i);
-        if (amap && opusPts.has(amap[1])) {
-          out.push(
-            `a=rtpmap:${amap[1]} opus/${CFG.opusSampleRate}/${CFG.opusChannels}`
-          );
-          continue;
-        }
-
-        const afmtp = line.match(/^a=fmtp:(\d+)\s+/i);
-        if (afmtp && opusPts.has(afmtp[1])) {
-          let next = line;
-          next = upsertFmtp(next, 'minptime', CFG.opusMinPtime);
-          next = upsertFmtp(next, 'ptime', CFG.opusPtime);
-          next = upsertFmtp(next, 'maxaveragebitrate', String(CFG.audioMaxBitrateBps));
-          next = upsertFmtp(next, 'maxplaybackrate', CFG.opusSampleRate);
-          next = upsertFmtp(next, 'sprop-maxcapturerate', CFG.opusSampleRate);
-          next = upsertFmtp(next, 'stereo', CFG.opusStereo);
-          next = upsertFmtp(next, 'sprop-stereo', CFG.opusSpropStereo);
-          next = upsertFmtp(next, 'cbr', CFG.opusCbr);
-          next = upsertFmtp(next, 'usedtx', CFG.opusUseDtx);
-          next = upsertFmtp(next, 'useinbandfec', CFG.opusUseInbandFec);
-          out.push(next);
-          continue;
-        }
-      }
-
-      if (/^b=AS:/i.test(line)) {
-        out.push(`b=AS:${isVideo ? CFG.videoMaxBitrateKbps : CFG.audioMaxBitrateKbps}`);
-        continue;
-      }
-      if (/^b=TIAS:/i.test(line)) {
-        out.push(`b=TIAS:${isVideo ? CFG.videoMaxBitrateBps : CFG.audioMaxBitrateBps}`);
-        continue;
-      }
-
-      out.push(line);
-    }
-
-    return out;
-  }
-
-  function mungeSdp(sdp, source) {
-    if (!sdp || typeof sdp !== 'string') return sdp;
-    const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
-    const lines = sdp.split(/\r?\n/);
-    const mIndices = [];
-    lines.forEach((line, idx) => {
-      if (line.startsWith('m=')) mIndices.push(idx);
-    });
-    if (!mIndices.length) return sdp;
-
-    const result = lines.slice(0, mIndices[0]);
-    for (let i = 0; i < mIndices.length; i++) {
-      const start = mIndices[i];
-      const end = i + 1 < mIndices.length ? mIndices[i + 1] : lines.length;
-      result.push(...mungeBlock(lines.slice(start, end), source));
-    }
-    return result.join(eol);
-  }
-
-  function buildSessionDescription(desc, source) {
-    if (!desc || !desc.sdp) return desc;
-    const sdp = mungeSdp(desc.sdp, source);
-    if (typeof RTCSessionDescription === 'function') {
-      return new RTCSessionDescription({ type: desc.type, sdp });
-    }
-    return { type: desc.type, sdp };
-  }
-
-  function normalizeVideoConstraint(videoConstraint) {
+  const normalizeVideoConstraint = (videoConstraint) => {
+    if (videoConstraint === false) return false;
     const base =
       videoConstraint && typeof videoConstraint === 'object' ? { ...videoConstraint } : {};
-
-    if (typeof base.width === 'object' && base.width !== null) {
-      base.width = {
-        ...base.width,
-        ideal: CFG.videoWidth,
-        max: CFG.videoWidth,
-      };
-    } else {
-      base.width = { ideal: CFG.videoWidth, max: CFG.videoWidth };
-    }
-
-    if (typeof base.height === 'object' && base.height !== null) {
-      base.height = {
-        ...base.height,
-        ideal: CFG.videoHeight,
-        max: CFG.videoHeight,
-      };
-    } else {
-      base.height = { ideal: CFG.videoHeight, max: CFG.videoHeight };
-    }
-
-    if (typeof base.frameRate === 'object' && base.frameRate !== null) {
-      base.frameRate = {
-        ...base.frameRate,
-        ideal: CFG.videoFps,
-        max: CFG.videoFps,
-      };
-    } else {
-      base.frameRate = { ideal: CFG.videoFps, max: CFG.videoFps };
-    }
-
-    return base;
-  }
-
-  function normalizeAudioConstraint(audioConstraint) {
-    if (audioConstraint === false) return false;
-    if (audioConstraint && typeof audioConstraint === 'object') {
-      return {
-        ...audioConstraint,
-        sampleRate: { ideal: CFG.audioSampleRateIdeal },
-        channelCount: { ideal: CFG.audioChannelsIdeal },
-      };
-    }
     return {
-      sampleRate: { ideal: CFG.audioSampleRateIdeal },
-      channelCount: { ideal: CFG.audioChannelsIdeal },
+      ...base,
+      width: stripMinBound(base.width, CFG.videoWidth),
+      height: stripMinBound(base.height, CFG.videoHeight),
+      frameRate: stripMinBound(base.frameRate, CFG.videoFps),
     };
-  }
+  };
 
-  async function enforceVideoTrack(track) {
-    if (!track || track.kind !== 'video') return;
+  const normalizeAudioConstraint = (audioConstraint) => {
+    if (audioConstraint === false) return false;
+    const base =
+      audioConstraint && typeof audioConstraint === 'object' ? { ...audioConstraint } : {};
+    return {
+      ...base,
+      sampleRate: stripMinBound(base.sampleRate, CFG.opusSampleRateIdeal),
+      channelCount: stripMinBound(base.channelCount, CFG.opusChannelsIdeal),
+    };
+  };
 
-    if (CFG.videoContentHint && 'contentHint' in track) {
-      try {
-        if (track.contentHint !== CFG.videoContentHint) {
-          track.contentHint = CFG.videoContentHint;
-        }
-      } catch (err) {
-        logWarn('track.contentHint warning:', err);
+  const applyContentHint = (track) => {
+    if (!track || track.kind !== 'video' || !CFG.videoContentHint) return;
+    if (!('contentHint' in track)) return;
+    try {
+      if (track.contentHint !== CFG.videoContentHint) {
+        track.contentHint = CFG.videoContentHint;
       }
+    } catch (err) {
+      logWarn('track.contentHint warning:', err);
     }
+  };
 
-    if (!CFG.enforceTrackConstraints || typeof track.applyConstraints !== 'function') {
+  const applyTrackResolutionConstraints = async (track, width, height, fps, force = false) => {
+    if (!track || track.kind !== 'video' || track.readyState === 'ended') return;
+    applyContentHint(track);
+
+    if (typeof track.applyConstraints !== 'function') return;
+    if (!force && (!CFG.enforceInitialTrackConstraints || constrainedTracks.has(track))) {
       return;
     }
+    constrainedTracks.add(track);
+
     try {
       await track.applyConstraints({
-        width: { ideal: CFG.videoWidth, max: CFG.videoWidth },
-        height: { ideal: CFG.videoHeight, max: CFG.videoHeight },
-        frameRate: { ideal: CFG.videoFps, max: CFG.videoFps },
+        width: { ideal: width },
+        height: { ideal: height },
+        frameRate: { ideal: fps },
       });
     } catch (err) {
       logWarn('track.applyConstraints warning:', err);
     }
-  }
+  };
 
-  async function enforceVideoStream(stream) {
-    if (!stream || typeof stream.getVideoTracks !== 'function') return stream;
-    for (const track of stream.getVideoTracks()) {
-      await enforceVideoTrack(track);
-    }
-    return stream;
-  }
-
-  function wrapDisplayStreamWithCanvas(sourceStream) {
-    if (!CFG.canvasPreprocess || typeof sourceStream?.getVideoTracks !== 'function') {
-      return sourceStream;
-    }
-    if (typeof document === 'undefined' || typeof HTMLCanvasElement === 'undefined') {
-      return sourceStream;
-    }
-
-    const videoTracks = sourceStream.getVideoTracks();
-    const srcVideoTrack = videoTracks[0];
-    if (!srcVideoTrack || typeof HTMLCanvasElement.prototype.captureStream !== 'function') {
-      return sourceStream;
-    }
-
-    try {
-      const videoEl = document.createElement('video');
-      videoEl.muted = true;
-      videoEl.playsInline = true;
-      videoEl.autoplay = true;
-      videoEl.srcObject = new MediaStream([srcVideoTrack]);
-
-      const canvas = document.createElement('canvas');
-      canvas.width = CFG.videoWidth;
-      canvas.height = CFG.videoHeight;
-
-      const ctx = canvas.getContext('2d', {
-        alpha: false,
-        desynchronized: true,
-      });
-      if (!ctx) return sourceStream;
-
-      ctx.imageSmoothingEnabled = Boolean(CFG.canvasSmoothingEnabled);
-      if ('imageSmoothingQuality' in ctx && CFG.canvasSmoothingQuality) {
-        ctx.imageSmoothingQuality = CFG.canvasSmoothingQuality;
-      }
-
-      // Fill initial black frame so captureStream immediately has a valid frame
-      ctx.fillStyle = '#000000';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-      const capturedStream = canvas.captureStream(CFG.videoFps);
-      const outStream = new MediaStream();
-      const capVideoTrack = capturedStream.getVideoTracks()[0];
-
-      if (capVideoTrack) {
-        outStream.addTrack(capVideoTrack);
-        if (typeof capVideoTrack.requestFrame === 'function') {
-          try {
-            capVideoTrack.requestFrame();
-          } catch (_) {}
-        }
-      }
-
-      for (const extraVt of videoTracks.slice(1)) {
-        try {
-          extraVt.stop();
-        } catch (_) {}
-      }
-      if (typeof sourceStream.getAudioTracks === 'function') {
-        for (const at of sourceStream.getAudioTracks()) {
-          outStream.addTrack(at);
-        }
-      }
-
-      let rafId = 0;
-      let stopped = false;
-
-      const paintOnce = () => {
-        if (stopped) return false;
-        if (videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
-          ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
-          if (capVideoTrack && typeof capVideoTrack.requestFrame === 'function') {
-            try {
-              capVideoTrack.requestFrame();
-            } catch (_) {}
-          }
-          return true;
-        }
-        return false;
-      };
-
-      const drawFrame = () => {
-        if (stopped) return;
-        paintOnce();
-        rafId = requestAnimationFrame(drawFrame);
-      };
-
-      videoEl.addEventListener(
-        'loadedmetadata',
-        () => {
-          videoEl.play().catch((err) => logWarn('canvas videoEl.play() warning:', err));
-          paintOnce();
-        },
-        { once: true }
-      );
-      videoEl.addEventListener('canplay', paintOnce, { once: true });
-      videoEl.play().catch(() => {});
-      rafId = requestAnimationFrame(drawFrame);
-
-      const cleanup = () => {
-        if (stopped) return;
-        stopped = true;
-        if (rafId) cancelAnimationFrame(rafId);
-        try {
-          videoEl.pause();
-          videoEl.srcObject = null;
-        } catch (_) {}
-        for (const t of outStream.getTracks()) {
-          try {
-            t.stop();
-          } catch (_) {}
-        }
-        try {
-          srcVideoTrack.stop();
-        } catch (_) {}
-      };
-
-      srcVideoTrack.addEventListener('ended', cleanup, { once: true });
-      for (const outVt of outStream.getVideoTracks()) {
-        outVt.addEventListener('ended', cleanup, { once: true });
-      }
-
-      return outStream;
-    } catch (err) {
-      logWarn('canvas pre-processor fallback to raw display stream:', err);
-      return sourceStream;
-    }
-  }
-
-  function patchMediaDevices() {
+  const patchMediaDevices = () => {
     const md = navigator.mediaDevices;
     if (!md) return;
-
-    if (typeof md.getUserMedia === 'function') {
-      const origGUM = md.getUserMedia.bind(md);
-      md.getUserMedia = async (constraints = {}) => {
-        const next = { ...(constraints || {}) };
-        if (next.video) {
-          next.video = normalizeVideoConstraint(next.video);
-        }
-        if (next.audio) {
-          next.audio = normalizeAudioConstraint(next.audio);
-        }
-        const stream = await origGUM(next);
-        return enforceVideoStream(stream);
-      };
-    }
 
     if (typeof md.getDisplayMedia === 'function') {
       const origGDM = md.getDisplayMedia.bind(md);
       md.getDisplayMedia = async (constraints = {}) => {
-        const next = { ...(constraints || {}) };
-        next.video = normalizeVideoConstraint(next.video);
-        if (next.audio !== false) {
-          next.audio = normalizeAudioConstraint(next.audio ?? true);
+        const next = {
+          ...(constraints ?? {}),
+          video: normalizeVideoConstraint(constraints?.video),
+        };
+        if (constraints?.audio !== false) {
+          next.audio = normalizeAudioConstraint(constraints?.audio ?? true);
         }
-        const rawStream = await origGDM(next);
-        const processedStream = wrapDisplayStreamWithCanvas(rawStream);
-        return enforceVideoStream(processedStream);
+
+        const stream = await origGDM(next);
+        registerScreenStream(stream);
+        await Promise.all(
+          stream
+            .getVideoTracks()
+            .map((track) =>
+              applyTrackResolutionConstraints(track, CFG.videoWidth, CFG.videoHeight, CFG.videoFps, false)
+            )
+        );
+        return stream;
       };
     }
-  }
 
-  async function enforceSenderParameters(pc) {
-    if (!pc || pc.connectionState === 'closed' || pc.signalingState === 'closed') return;
-    if (!CFG.applyOutbound) return;
+    if (typeof md.getUserMedia === 'function') {
+      const origGUM = md.getUserMedia.bind(md);
+      md.getUserMedia = async (constraints = {}) => {
+        const next = { ...(constraints ?? {}) };
+        if (next.video) next.video = normalizeVideoConstraint(next.video);
+        if (next.audio) next.audio = normalizeAudioConstraint(next.audio);
+        return origGUM(next);
+      };
+    }
+  };
 
-    const senders = typeof pc.getSenders === 'function' ? pc.getSenders() : [];
-    for (const sender of senders) {
-      if (
-        !sender ||
-        !sender.track ||
-        typeof sender.getParameters !== 'function' ||
-        typeof sender.setParameters !== 'function'
-      ) {
-        continue;
-      }
+  // --- Direct SDP fmtp & Bandwidth Replacement ---
 
-      if (sender.track.kind === 'video') {
-        await enforceVideoTrack(sender.track);
-      }
+  const splitSdpSections = (sdp) => {
+    const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
+    const lines = sdp.split(/\r?\n/);
+    const sections = [];
+    let current = { kind: 'session', lines: [] };
 
-      try {
-        const params = sender.getParameters();
-        if (!params || !Array.isArray(params.encodings) || !params.encodings.length) continue;
-
-        let changed = false;
-
-        if (
-          sender.track.kind === 'video' &&
-          params.degradationPreference !== CFG.degradationPreference
-        ) {
-          params.degradationPreference = CFG.degradationPreference;
-          changed = true;
-        }
-
-        params.encodings = params.encodings.map((enc) => {
-          const copy = { ...enc };
-          if (sender.track.kind === 'video') {
-            if (copy.scaleResolutionDownBy !== CFG.scaleResolutionDownBy) {
-              copy.scaleResolutionDownBy = CFG.scaleResolutionDownBy;
-              changed = true;
-            }
-            if (copy.maxFramerate !== CFG.videoFps) {
-              copy.maxFramerate = CFG.videoFps;
-              changed = true;
-            }
-            if (copy.maxBitrate !== CFG.videoMaxBitrateBps) {
-              copy.maxBitrate = CFG.videoMaxBitrateBps;
-              changed = true;
-            }
-          } else if (sender.track.kind === 'audio') {
-            if (copy.maxBitrate !== CFG.audioMaxBitrateBps) {
-              copy.maxBitrate = CFG.audioMaxBitrateBps;
-              changed = true;
-            }
-          }
-          return copy;
-        });
-
-        if (changed) {
-          await sender.setParameters(params);
-        }
-      } catch (err) {
-        logWarn('setParameters warning:', err);
+    for (const line of lines) {
+      if (line === '') continue;
+      const mMatch = line.match(/^m=(audio|video|application|\S+)\s+/i);
+      if (mMatch) {
+        sections.push(current);
+        current = {
+          kind: mMatch[1].toLowerCase(),
+          lines: [line],
+        };
+      } else {
+        current.lines.push(line);
       }
     }
-  }
+    sections.push(current);
+    return { eol, sections };
+  };
 
-  function attachPeer(pc) {
+  const findVideoPayloadTypes = (sectionLines) => {
+    const pts = new Set();
+    for (const line of sectionLines) {
+      const match = line.match(/^a=rtpmap:(\d+)\s+([^/\s]+)/i);
+      if (match && !/^(red|ulpfec|flexfec|rtx|cn)$/i.test(match[2])) {
+        pts.add(match[1]);
+      }
+    }
+    return pts;
+  };
+
+  const findCodecPayloadTypes = (sectionLines, codecName) => {
+    const pts = new Set();
+    const target = codecName.toLowerCase();
+    for (const line of sectionLines) {
+      const match = line.match(/^a=rtpmap:(\d+)\s+([^/\s]+)/i);
+      if (match && match[2].toLowerCase() === target) {
+        pts.add(match[1]);
+      }
+    }
+    return pts;
+  };
+
+  const replaceFmtpParams = (line, entries) => {
+    const match = line.match(/^(a=fmtp:\d+\s+)(.*)$/);
+    if (!match) return line;
+
+    const [, prefix, rawParams] = match;
+    const map = new Map();
+    const order = [];
+
+    for (const token of rawParams.split(';')) {
+      const trimmed = token.trim();
+      if (!trimmed) continue;
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx === -1) {
+        const key = trimmed;
+        const lower = key.toLowerCase();
+        if (!map.has(lower)) order.push(lower);
+        map.set(lower, { key, value: null });
+      } else {
+        const key = trimmed.slice(0, eqIdx).trim();
+        const val = trimmed.slice(eqIdx + 1).trim();
+        const lower = key.toLowerCase();
+        if (!map.has(lower)) order.push(lower);
+        map.set(lower, { key, value: val });
+      }
+    }
+
+    for (const [key, value] of entries) {
+      const lower = key.toLowerCase();
+      if (!map.has(lower)) order.push(lower);
+      map.set(lower, { key, value: String(value) });
+    }
+
+    const formatted = order
+      .map((lower) => {
+        const item = map.get(lower);
+        return item.value === null ? item.key : `${item.key}=${item.value}`;
+      })
+      .join(';');
+
+    return `${prefix}${formatted}`;
+  };
+
+  const replaceSectionFmtp = (lines, payloadTypes, entries) => {
+    if (payloadTypes.size === 0) return lines;
+    const seenPts = new Set();
+    const updated = lines.map((line) => {
+      const m = line.match(/^a=fmtp:(\d+)\s+/);
+      if (m && payloadTypes.has(m[1])) {
+        seenPts.add(m[1]);
+        return replaceFmtpParams(line, entries);
+      }
+      return line;
+    });
+
+    const paramString = entries.map(([k, v]) => `${k}=${v}`).join(';');
+    for (const pt of payloadTypes) {
+      if (!seenPts.has(pt)) {
+        updated.push(`a=fmtp:${pt} ${paramString}`);
+      }
+    }
+    return updated;
+  };
+
+  const replaceBandwidthLines = (lines, kbps, bps) => {
+    const out = [];
+    let sawAs = false;
+    let sawTias = false;
+    let insertIdx = 1;
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (/^c=/i.test(line)) {
+        insertIdx = Math.max(insertIdx, i + 1);
+      }
+      if (/^b=AS:/i.test(line)) {
+        out.push(`b=AS:${kbps}`);
+        sawAs = true;
+      } else if (/^b=TIAS:/i.test(line)) {
+        out.push(`b=TIAS:${bps}`);
+        sawTias = true;
+      } else {
+        out.push(line);
+      }
+    }
+
+    if (!sawAs || !sawTias) {
+      const additions = [];
+      if (!sawAs) additions.push(`b=AS:${kbps}`);
+      if (!sawTias) additions.push(`b=TIAS:${bps}`);
+      out.splice(Math.min(insertIdx, out.length), 0, ...additions);
+    }
+
+    return out;
+  };
+
+  const mungeSectionLines = (section, useFallbackVideo) => {
+    if (section.kind === 'audio' && CFG.applyOutboundAudio) {
+      let lines = [...section.lines];
+      if (CFG.applyOpusFmtp) {
+        const opusPts = findCodecPayloadTypes(lines, CFG.opusCodecName);
+        lines = replaceSectionFmtp(lines, opusPts, [
+          ['maxaveragebitrate', CFG.audioMaxBitrateBps],
+          ['maxplaybackrate', CFG.opusSampleRateIdeal],
+          ['sprop-maxcapturerate', CFG.opusSampleRateIdeal],
+          ['stereo', CFG.opusStereo],
+          ['sprop-stereo', CFG.opusSpropStereo],
+          ['cbr', CFG.opusCbr],
+          ['usedtx', CFG.opusUseDtx],
+          ['useinbandfec', CFG.opusUseInbandFec],
+        ]);
+      }
+      if (CFG.applyBandwidthLines) {
+        lines = replaceBandwidthLines(lines, CFG.audioMaxBitrateKbps, CFG.audioMaxBitrateBps);
+      }
+      return lines;
+    }
+
+    if (section.kind === 'video' && CFG.applyOutboundVideo) {
+      let lines = [...section.lines];
+      const maxKbps = useFallbackVideo ? CFG.fallbackVideoMaxBitrateKbps : CFG.videoMaxBitrateKbps;
+      const maxBps = useFallbackVideo ? CFG.fallbackVideoMaxBitrateBps : CFG.videoMaxBitrateBps;
+
+      if (CFG.applyVideoFmtp) {
+        const videoPts = findVideoPayloadTypes(lines);
+        lines = replaceSectionFmtp(lines, videoPts, [
+          ['x-google-start-bitrate', CFG.videoStartBitrateKbps],
+          ['x-google-max-bitrate', maxKbps],
+          ['x-google-min-bitrate', CFG.videoMinBitrateKbps],
+        ]);
+      }
+
+      if (CFG.applyH264Fmtp) {
+        const h264Pts = findCodecPayloadTypes(lines, 'H264');
+        lines = replaceSectionFmtp(lines, h264Pts, [
+          ['max-br', maxKbps],
+          ['max-mbps', CFG.h264MaxMbps],
+          ['max-fs', CFG.h264MaxFs],
+        ]);
+      }
+
+      if (CFG.applyBandwidthLines) {
+        lines = replaceBandwidthLines(lines, maxKbps, maxBps);
+      }
+      return lines;
+    }
+
+    return section.lines;
+  };
+
+  const shouldMungeDirection = (origin, type) => {
+    const t = (type || '').toLowerCase();
+    if (origin === 'local') {
+      if (t === 'offer') return CFG.mungeLocalOffer;
+      if (t === 'answer' || t === 'pranswer') return CFG.mungeLocalAnswer;
+      return CFG.mungeLocalOffer || CFG.mungeLocalAnswer;
+    }
+    if (origin === 'remote') {
+      if (t === 'offer') return CFG.mungeRemoteOffer;
+      if (t === 'answer' || t === 'pranswer') return CFG.mungeRemoteAnswer;
+      return CFG.mungeRemoteOffer || CFG.mungeRemoteAnswer;
+    }
+    return false;
+  };
+
+  const maybeMungeDescription = (desc, origin, pc) => {
+    if (!CFG.enableSdpMunge || !desc?.sdp) return desc;
+    if (!shouldMungeDirection(origin, desc.type)) return desc;
+
+    try {
+      const useFallback = Boolean(pc && peerFallbackDone.get(pc));
+      const { eol, sections } = splitSdpSections(desc.sdp);
+      const mungedSdp = sections.flatMap((sec) => mungeSectionLines(sec, useFallback)).join(eol) + eol;
+      if (!mungedSdp || mungedSdp === desc.sdp) return desc;
+
+      if (typeof RTCSessionDescription === 'function') {
+        return new RTCSessionDescription({ type: desc.type, sdp: mungedSdp });
+      }
+      return { type: desc.type, sdp: mungedSdp };
+    } catch (err) {
+      logWarn(`SDP munge (${origin}/${desc.type}) skipped:`, err);
+      return desc;
+    }
+  };
+
+  // --- One-Shot Sender Setup ---
+
+  const applySenderOnce = async (pc, sender) => {
+    const track = sender?.track;
+    if (
+      !sender ||
+      !track ||
+      track.readyState === 'ended' ||
+      appliedSenders.has(sender) ||
+      typeof sender.getParameters !== 'function' ||
+      typeof sender.setParameters !== 'function'
+    ) {
+      return;
+    }
+
+    const kind = track.kind;
+    if (kind === 'video' && !CFG.applyOutboundVideo) return;
+    if (kind === 'audio' && !CFG.applyOutboundAudio) return;
+    if (kind === 'video' && CFG.requireScreenShareForOverrides && !isScreenShareTrack(track)) {
+      return;
+    }
+
+    appliedSenders.add(sender);
+
+    if (kind === 'video') {
+      applyContentHint(track);
+    }
+
+    const useFallback = Boolean(peerFallbackDone.get(pc));
+    const scale =
+      kind === 'video' && useFallback
+        ? Math.max(CFG.scaleResolutionDownBy, CFG.fallbackScaleResolutionDownBy)
+        : CFG.scaleResolutionDownBy;
+    const fps = kind === 'video' && useFallback ? CFG.fallbackVideoFps : CFG.videoFps;
+    const maxBitrate =
+      kind === 'video'
+        ? useFallback
+          ? CFG.fallbackVideoMaxBitrateBps
+          : CFG.videoMaxBitrateBps
+        : CFG.audioMaxBitrateBps;
+
+    try {
+      const params = sender.getParameters();
+      if (!params || !Array.isArray(params.encodings) || params.encodings.length === 0) return;
+
+      const nextParams = { ...params };
+      if (kind === 'video' && CFG.degradationPreference && 'degradationPreference' in nextParams) {
+        nextParams.degradationPreference = CFG.degradationPreference;
+      }
+
+      nextParams.encodings = params.encodings.map((enc) => {
+        const copy = { ...enc };
+        if (kind === 'video') {
+          copy.scaleResolutionDownBy = scale;
+          copy.maxFramerate = fps;
+          copy.maxBitrate = maxBitrate;
+        } else if (kind === 'audio') {
+          copy.maxBitrate = maxBitrate;
+        }
+        return copy;
+      });
+
+      await sender.setParameters(nextParams);
+    } catch (err) {
+      logWarn(`One-shot setParameters (${kind}) warning:`, err);
+    }
+  };
+
+  const applyPeerSendersOnce = async (pc) => {
+    if (!pc || pc.connectionState === 'closed' || pc.signalingState === 'closed') return;
+    if (!hasActiveScreenShareOnPeer(pc)) return;
+
+    const senders = pc.getSenders?.() ?? [];
+    for (const sender of senders) {
+      await applySenderOnce(pc, sender);
+    }
+  };
+
+  const maybeOneShot720pFallback = async (pc) => {
+    if (!CFG.enableLowFps720pFallback || peerFallbackDone.get(pc)) return;
+    if (typeof pc?.getStats !== 'function') return;
+
+    const videoSender = (pc.getSenders?.() ?? []).find(
+      (s) => s?.track?.kind === 'video' && s.track.readyState !== 'ended'
+    );
+    if (!videoSender?.track) return;
+
+    try {
+      const report = await pc.getStats(videoSender.track);
+      for (const item of report.values()) {
+        if (
+          item?.type === 'outbound-rtp' &&
+          (item.kind === 'video' || item.mediaType === 'video') &&
+          typeof item.framesPerSecond === 'number' &&
+          item.framesPerSecond > 0 &&
+          item.framesPerSecond < CFG.lowFpsThreshold
+        ) {
+          peerFallbackDone.set(pc, true);
+          appliedSenders.delete(videoSender);
+          await applyTrackResolutionConstraints(
+            videoSender.track,
+            CFG.fallbackVideoWidth,
+            CFG.fallbackVideoHeight,
+            CFG.fallbackVideoFps,
+            true
+          );
+          await applySenderOnce(pc, videoSender);
+          break;
+        }
+      }
+    } catch {
+      // Ignore transient stats failure
+    }
+  };
+
+  // --- Peer Connection Instrumentation ---
+
+  const attachPeer = (pc) => {
     if (!pc || peers.has(pc)) return;
     peers.add(pc);
 
-    const origCreateOffer = pc.createOffer.bind(pc);
-    const origCreateAnswer = pc.createAnswer.bind(pc);
-    const origSetLocal = pc.setLocalDescription.bind(pc);
-    const origSetRemote = pc.setRemoteDescription.bind(pc);
-    const origAddTrack = typeof pc.addTrack === 'function' ? pc.addTrack.bind(pc) : null;
-    const origAddTransceiver =
-      typeof pc.addTransceiver === 'function' ? pc.addTransceiver.bind(pc) : null;
+    const origSetLocal = pc.setLocalDescription?.bind(pc);
+    const origSetRemote = pc.setRemoteDescription?.bind(pc);
+    const origAddTrack = pc.addTrack?.bind(pc);
 
-    pc.createOffer = async (opts) => {
-      const offer = await origCreateOffer(opts);
-      return CFG.applyLocal ? buildSessionDescription(offer, 'local') : offer;
-    };
+    if (origSetLocal) {
+      pc.setLocalDescription = (desc) =>
+        enqueuePeerTask(pc, async () => {
+          const targetDesc = desc?.sdp ? maybeMungeDescription(desc, 'local', pc) : desc;
+          try {
+            const res = await origSetLocal(targetDesc);
+            await applyPeerSendersOnce(pc);
+            void maybeOneShot720pFallback(pc);
+            return res;
+          } catch (err) {
+            if (targetDesc !== desc && desc) {
+              logWarn('setLocalDescription munged SDP fallback:', err);
+              const res = await origSetLocal(desc);
+              await applyPeerSendersOnce(pc);
+              return res;
+            }
+            throw err;
+          }
+        });
+    }
 
-    pc.createAnswer = async (opts) => {
-      const answer = await origCreateAnswer(opts);
-      return CFG.applyLocal ? buildSessionDescription(answer, 'local') : answer;
-    };
-
-    pc.setLocalDescription = async (desc) => {
-      if (!desc || !desc.sdp) return origSetLocal(desc);
-      if (!CFG.applyLocal) {
-        const res = await origSetLocal(desc);
-        await enforceSenderParameters(pc);
-        return res;
-      }
-      try {
-        const res = await origSetLocal(buildSessionDescription(desc, 'local'));
-        await enforceSenderParameters(pc);
-        return res;
-      } catch (err) {
-        logWarn('setLocalDescription munged SDP failed, falling back:', err);
-        const res = await origSetLocal(desc);
-        await enforceSenderParameters(pc);
-        return res;
-      }
-    };
-
-    pc.setRemoteDescription = async (desc) => {
-      if (!desc || !desc.sdp) return origSetRemote(desc);
-      if (!CFG.applyRemote) {
-        const res = await origSetRemote(desc);
-        await enforceSenderParameters(pc);
-        return res;
-      }
-      try {
-        const res = await origSetRemote(buildSessionDescription(desc, 'remote'));
-        await enforceSenderParameters(pc);
-        return res;
-      } catch (err) {
-        logWarn('setRemoteDescription munged SDP failed, falling back:', err);
-        const res = await origSetRemote(desc);
-        await enforceSenderParameters(pc);
-        return res;
-      }
-    };
+    if (origSetRemote) {
+      pc.setRemoteDescription = (desc) =>
+        enqueuePeerTask(pc, async () => {
+          const targetDesc = desc?.sdp ? maybeMungeDescription(desc, 'remote', pc) : desc;
+          try {
+            const res = await origSetRemote(targetDesc);
+            await applyPeerSendersOnce(pc);
+            return res;
+          } catch (err) {
+            if (targetDesc !== desc && desc) {
+              logWarn('setRemoteDescription munged SDP fallback:', err);
+              const res = await origSetRemote(desc);
+              await applyPeerSendersOnce(pc);
+              return res;
+            }
+            throw err;
+          }
+        });
+    }
 
     if (origAddTrack) {
       pc.addTrack = (track, ...streams) => {
         const sender = origAddTrack(track, ...streams);
-        queueMicrotask(() => {
-          enforceSenderParameters(pc);
-        });
+        if (track?.kind === 'video' && (isScreenShareTrack(track) || !CFG.requireScreenShareForOverrides)) {
+          void applyTrackResolutionConstraints(
+            track,
+            CFG.videoWidth,
+            CFG.videoHeight,
+            CFG.videoFps,
+            false
+          );
+        }
+        void enqueuePeerTask(pc, () => applySenderOnce(pc, sender));
         return sender;
       };
     }
 
-    if (origAddTransceiver) {
-      pc.addTransceiver = (trackOrKind, init) => {
-        const transceiver = origAddTransceiver(trackOrKind, init);
-        queueMicrotask(() => {
-          enforceSenderParameters(pc);
-        });
-        return transceiver;
-      };
-    }
-  }
+    pc.addEventListener?.('connectionstatechange', () => {
+      if (pc.connectionState === 'closed' || pc.connectionState === 'failed') {
+        peers.delete(pc);
+      }
+    });
+  };
 
   patchMediaDevices();
 
@@ -749,20 +689,13 @@
         attachPeer(pc);
         return pc;
       },
+      get(target, prop, receiver) {
+        return Reflect.get(target, prop, receiver);
+      },
     });
     window.RTCPeerConnection = WrappedPC;
     if (window.webkitRTCPeerConnection) {
       window.webkitRTCPeerConnection = WrappedPC;
     }
   }
-
-  setInterval(() => {
-    for (const pc of peers) {
-      if (pc.connectionState === 'closed' || pc.signalingState === 'closed') {
-        peers.delete(pc);
-        continue;
-      }
-      enforceSenderParameters(pc);
-    }
-  }, CFG.senderGuardIntervalMs);
 })();
