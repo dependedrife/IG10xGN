@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         IG WebRTC 1080p30 High-Bitrate & Max-FPS Guard
+// @name         IG WebRTC 720p30 Maintain-Framerate & Maxed Opus Guard
 // @namespace    https://instagram.com/
-// @version      7.39.0
-// @description  One-shot SDP fmtp & bandwidth override targeting 1080p30 sharpness, high bitrate, and maintain-framerate priority
+// @version      7.40.0
+// @description  One-shot SDP fmtp & bandwidth override targeting 1280x720 at 30 fps with maintain-framerate priority and maxed Opus audio
 // @match        https://www.instagram.com/*
 // @run-at       document-start
 // @grant        none
@@ -28,30 +28,30 @@
     applyOutboundVideo: true,
     applyOutboundAudio: true,
 
-    // 1080p30 High-Bitrate Sharpness & FPS Priority Targets
-    videoWidth: 1920,
-    videoHeight: 1080,
+    // 720p30 Maintain-Framerate Targets
+    videoWidth: 1280,
+    videoHeight: 720,
     videoFps: 30,
     videoContentHint: 'detail',
     scaleResolutionDownBy: 1,
     degradationPreference: 'maintain-framerate',
-    videoMaxBitrateBps: 25_000_000,
-    videoMaxBitrateKbps: 25_000,
-    videoStartBitrateKbps: 12_000,
-    videoMinBitrateKbps: 6_000,
-    h264MaxMbps: 244_800, // 1920x1080 @ 30 fps macroblocks/sec
-    h264MaxFs: 8_160, // 1920x1080 frame size in macroblocks
+    videoMaxBitrateBps: 12_000_000,
+    videoMaxBitrateKbps: 12_000,
+    videoStartBitrateKbps: 6_000,
+    videoMinBitrateKbps: 3_000,
+    h264MaxMbps: 108_000, // 1280x720 @ 30 fps macroblocks/sec (3600 MB * 30 fps)
+    h264MaxFs: 3_600, // 1280x720 / 256 macroblocks
     enforceInitialTrackConstraints: true,
 
-    // Fallback disabled by default so nothing drops automatically
+    // Fallback disabled by default so 720p30 stays primary
     enableLowFps720pFallback: false,
     lowFpsThreshold: 10,
     fallbackVideoWidth: 1280,
     fallbackVideoHeight: 720,
     fallbackVideoFps: 30,
-    fallbackScaleResolutionDownBy: 1.5,
-    fallbackVideoMaxBitrateBps: 12_000_000,
-    fallbackVideoMaxBitrateKbps: 12_000,
+    fallbackScaleResolutionDownBy: 1,
+    fallbackVideoMaxBitrateBps: 8_000_000,
+    fallbackVideoMaxBitrateKbps: 8_000,
 
     // Opus Audio Targets (48 kHz, stereo, CBR, no DTX, 510 kbps)
     opusCodecName: 'opus',
