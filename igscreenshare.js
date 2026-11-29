@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         IG WebRTC 720p30 Maintain-Framerate & Maxed Opus Guard
+// @name         IG WebRTC 720p30 Framerate-First & Maxed Opus Guard
 // @namespace    https://instagram.com/
-// @version      7.40.0
-// @description  One-shot SDP fmtp & bandwidth override targeting 1280x720 at 30 fps with maintain-framerate priority and maxed Opus audio
+// @version      7.41.0
+// @description  Framerate-first (maintain-framerate + motion hint) WebRTC 720p30 & maxed Opus override across all flows
 // @match        https://www.instagram.com/*
 // @run-at       document-start
 // @grant        none
@@ -12,7 +12,7 @@
   'use strict';
 
   const CFG = Object.freeze({
-    // SDP Munging Controls (one-shot at setLocalDescription / setRemoteDescription)
+    // SDP Munging Controls (all local/remote offers & answers)
     enableSdpMunge: true,
     mungeLocalOffer: true,
     mungeLocalAnswer: true,
@@ -28,30 +28,30 @@
     applyOutboundVideo: true,
     applyOutboundAudio: true,
 
-    // 720p30 Maintain-Framerate Targets
+    // 720p30 Framerate-First & High-Quality Targets
     videoWidth: 1280,
     videoHeight: 720,
     videoFps: 30,
-    videoContentHint: 'detail',
+    videoContentHint: 'motion', // Framerate-first hint for capture & encoder
     scaleResolutionDownBy: 1,
     degradationPreference: 'maintain-framerate',
-    videoMaxBitrateBps: 12_000_000,
-    videoMaxBitrateKbps: 12_000,
-    videoStartBitrateKbps: 6_000,
-    videoMinBitrateKbps: 3_000,
+    videoMaxBitrateBps: 15_000_000,
+    videoMaxBitrateKbps: 15_000,
+    videoStartBitrateKbps: 7_500,
+    videoMinBitrateKbps: 3_500,
     h264MaxMbps: 108_000, // 1280x720 @ 30 fps macroblocks/sec (3600 MB * 30 fps)
     h264MaxFs: 3_600, // 1280x720 / 256 macroblocks
     enforceInitialTrackConstraints: true,
 
-    // Fallback disabled by default so 720p30 stays primary
+    // Fallback disabled by default so 720p30 framerate-first stays primary
     enableLowFps720pFallback: false,
-    lowFpsThreshold: 10,
+    lowFpsThreshold: 12,
     fallbackVideoWidth: 1280,
     fallbackVideoHeight: 720,
     fallbackVideoFps: 30,
     fallbackScaleResolutionDownBy: 1,
-    fallbackVideoMaxBitrateBps: 8_000_000,
-    fallbackVideoMaxBitrateKbps: 8_000,
+    fallbackVideoMaxBitrateBps: 10_000_000,
+    fallbackVideoMaxBitrateKbps: 10_000,
 
     // Opus Audio Targets (48 kHz, stereo, CBR, no DTX, 510 kbps)
     opusCodecName: 'opus',
@@ -73,7 +73,7 @@
   const peers = new Set();
   const activeScreenTrackIds = new Set();
   const constrainedTracks = new WeakSet();
-  const appliedSenders = new WeakSet();
+  const senderTrackApplied = new WeakMap();
   const peerQueues = new WeakMap();
   const peerFallbackDone = new WeakMap();
 
@@ -251,7 +251,15 @@
         const next = { ...(constraints ?? {}) };
         if (next.video) next.video = normalizeVideoConstraint(next.video);
         if (next.audio) next.audio = normalizeAudioConstraint(next.audio);
-        return origGUM(next);
+        const stream = await origGUM(next);
+        await Promise.all(
+          stream
+            .getVideoTracks()
+            .map((track) =>
+              applyTrackResolutionConstraints(track, CFG.videoWidth, CFG.videoHeight, CFG.videoFps, false)
+            )
+        );
+        return stream;
       };
     }
   };
@@ -488,15 +496,14 @@
     }
   };
 
-  // --- One-Shot Sender Setup ---
+  // --- Sender Encoding Setup (Framerate-First) ---
 
-  const applySenderOnce = async (pc, sender) => {
+  const applySenderParams = async (pc, sender, force = false) => {
     const track = sender?.track;
     if (
       !sender ||
       !track ||
       track.readyState === 'ended' ||
-      appliedSenders.has(sender) ||
       typeof sender.getParameters !== 'function' ||
       typeof sender.setParameters !== 'function'
     ) {
@@ -510,7 +517,9 @@
       return;
     }
 
-    appliedSenders.add(sender);
+    if (!force && senderTrackApplied.get(sender) === track) {
+      return;
+    }
 
     if (kind === 'video') {
       applyContentHint(track);
@@ -538,31 +547,57 @@
         nextParams.degradationPreference = CFG.degradationPreference;
       }
 
+      let changed =
+        kind === 'video' &&
+        CFG.degradationPreference &&
+        'degradationPreference' in params &&
+        params.degradationPreference !== CFG.degradationPreference;
+
       nextParams.encodings = params.encodings.map((enc) => {
         const copy = { ...enc };
         if (kind === 'video') {
-          copy.scaleResolutionDownBy = scale;
-          copy.maxFramerate = fps;
-          copy.maxBitrate = maxBitrate;
+          if (copy.scaleResolutionDownBy !== scale) {
+            copy.scaleResolutionDownBy = scale;
+            changed = true;
+          }
+          if (copy.maxFramerate !== fps) {
+            copy.maxFramerate = fps;
+            changed = true;
+          }
+          if (copy.maxBitrate !== maxBitrate) {
+            copy.maxBitrate = maxBitrate;
+            changed = true;
+          }
+          if ('networkPriority' in copy && copy.networkPriority !== 'high') {
+            copy.networkPriority = 'high';
+            changed = true;
+          }
         } else if (kind === 'audio') {
-          copy.maxBitrate = maxBitrate;
+          if (copy.maxBitrate !== maxBitrate) {
+            copy.maxBitrate = maxBitrate;
+            changed = true;
+          }
         }
         return copy;
       });
 
-      await sender.setParameters(nextParams);
+      if (changed || force) {
+        await sender.setParameters(nextParams);
+      }
+      senderTrackApplied.set(sender, track);
+      logInfo('Applied sender parameters:', { kind, fps, maxBitrate, degradationPreference: nextParams.degradationPreference });
     } catch (err) {
-      logWarn(`One-shot setParameters (${kind}) warning:`, err);
+      logWarn(`setParameters (${kind}) warning:`, err);
     }
   };
 
-  const applyPeerSendersOnce = async (pc) => {
+  const applyPeerSenders = async (pc, force = false) => {
     if (!pc || pc.connectionState === 'closed' || pc.signalingState === 'closed') return;
     if (!hasActiveScreenShareOnPeer(pc)) return;
 
     const senders = pc.getSenders?.() ?? [];
     for (const sender of senders) {
-      await applySenderOnce(pc, sender);
+      await applySenderParams(pc, sender, force);
     }
   };
 
@@ -586,7 +621,6 @@
           item.framesPerSecond < CFG.lowFpsThreshold
         ) {
           peerFallbackDone.set(pc, true);
-          appliedSenders.delete(videoSender);
           await applyTrackResolutionConstraints(
             videoSender.track,
             CFG.fallbackVideoWidth,
@@ -594,7 +628,7 @@
             CFG.fallbackVideoFps,
             true
           );
-          await applySenderOnce(pc, videoSender);
+          await applySenderParams(pc, videoSender, true);
           break;
         }
       }
@@ -619,14 +653,14 @@
           const targetDesc = desc?.sdp ? maybeMungeDescription(desc, 'local', pc) : desc;
           try {
             const res = await origSetLocal(targetDesc);
-            await applyPeerSendersOnce(pc);
+            await applyPeerSenders(pc, false);
             void maybeOneShot720pFallback(pc);
             return res;
           } catch (err) {
             if (targetDesc !== desc && desc) {
               logWarn('setLocalDescription munged SDP fallback:', err);
               const res = await origSetLocal(desc);
-              await applyPeerSendersOnce(pc);
+              await applyPeerSenders(pc, false);
               return res;
             }
             throw err;
@@ -640,13 +674,13 @@
           const targetDesc = desc?.sdp ? maybeMungeDescription(desc, 'remote', pc) : desc;
           try {
             const res = await origSetRemote(targetDesc);
-            await applyPeerSendersOnce(pc);
+            await applyPeerSenders(pc, false);
             return res;
           } catch (err) {
             if (targetDesc !== desc && desc) {
               logWarn('setRemoteDescription munged SDP fallback:', err);
               const res = await origSetRemote(desc);
-              await applyPeerSendersOnce(pc);
+              await applyPeerSenders(pc, false);
               return res;
             }
             throw err;
@@ -669,7 +703,7 @@
             false
           );
         }
-        void enqueuePeerTask(pc, () => applySenderOnce(pc, sender));
+        void enqueuePeerTask(pc, () => applySenderParams(pc, sender, false));
         return sender;
       };
     }
