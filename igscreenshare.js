@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG WebRTC Framerate-First Max Quality (H.264 + Opus Only)
 // @namespace    https://instagram.com/
-// @version      7.41.0
+// @version      7.42.0
 // @description  Framerate-first WebRTC override with max quality headroom, H.264-only video, and maxed Opus audio across all flows
 // @match        https://www.instagram.com/*
 // @run-at       document-start
@@ -26,7 +26,7 @@
     // Strict Codec Lock (H.264 only for video, Opus only for audio)
     forceH264OnlyVideo: true,
     forceOpusOnlyAudio: true,
-    h264ProfileLevelId: '640028', // High profile level 4.0 (supports up to 1080p30 / 720p60)
+    h264ProfileLevelId: '640028',
     h264PacketizationMode: '1',
 
     // Scope control (all local/remote & audio/video flows)
@@ -38,27 +38,28 @@
     videoWidth: 1280,
     videoHeight: 720,
     videoFps: 60,
-    videoContentHint: 'motion', // 'motion' prioritizes smooth framerate; 'detail' prioritizes sharpness
+    videoContentHint: 'motion',
     scaleResolutionDownBy: 1,
     degradationPreference: 'maintain-framerate',
-    videoMaxBitrateBps: 15_000_000,
-    videoMaxBitrateKbps: 15_000,
-    videoStartBitrateKbps: 8_000,
-    videoMinBitrateKbps: 4_000,
-    h264MaxMbps: 216_000, // Macroblocks/sec headroom for smooth high-fps H.264
+    senderPriority: 'high',
+    videoMaxBitrateBps: 20_000_000,
+    videoMaxBitrateKbps: 20_000,
+    videoStartBitrateKbps: 12_000,
+    videoMinBitrateKbps: 8_000,
+    h264MaxMbps: 245_760,
     h264MaxFs: 8_160,
     enforceInitialTrackConstraints: true,
-    reapplySenderGuardMs: 2_500,
+    reapplySenderGuardMs: 1_500,
 
     // Fallback (keeps framerate priority first)
     enableLowFps720pFallback: false,
-    lowFpsThreshold: 15,
+    lowFpsThreshold: 20,
     fallbackVideoWidth: 1280,
     fallbackVideoHeight: 720,
     fallbackVideoFps: 60,
     fallbackScaleResolutionDownBy: 1,
-    fallbackVideoMaxBitrateBps: 12_000_000,
-    fallbackVideoMaxBitrateKbps: 12_000,
+    fallbackVideoMaxBitrateBps: 16_000_000,
+    fallbackVideoMaxBitrateKbps: 16_000,
 
     // Opus Audio Targets (48 kHz, stereo, CBR, no DTX, 510 kbps)
     opusCodecName: 'opus',
@@ -604,6 +605,9 @@
 
       nextParams.encodings = params.encodings.map((enc) => {
         const copy = { ...enc };
+        if (CFG.senderPriority) {
+          copy.priority = CFG.senderPriority;
+        }
         if (kind === 'video') {
           copy.scaleResolutionDownBy = scale;
           copy.maxFramerate = fps;
