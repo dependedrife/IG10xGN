@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         IG WebRTC Max Gameplay Framerate-First (H.264 + Opus Only)
+// @name         IG WebRTC 1080p30 Gameplay Framerate-First (Dynamic H.264 + Opus Max)
 // @namespace    https://instagram.com/
 // @version      7.42.0
-// @description  Framerate-first WebRTC override tuned for high-motion gameplay with H.264-only video and maxed Opus audio across all flows
+// @description  1080p30 gameplay-tuned WebRTC override prioritizing framerate first with dynamic H.264 and Opus payload overrides across all flows
 // @match        https://www.instagram.com/*
 // @run-at       document-start
 // @grant        none
@@ -23,10 +23,10 @@
     applyH264Fmtp: true,
     applyOpusFmtp: true,
 
-    // Strict Codec Lock (H.264 only for video, Opus only for audio)
+    // Strict Codec Lock (dynamic discovery of all H.264 & Opus payloads)
     forceH264OnlyVideo: true,
     forceOpusOnlyAudio: true,
-    h264ProfileLevelId: '640028',
+    h264ProfileLevelId: '640028', // High profile level 4.0 (1080p30 / 720p60 capable)
     h264PacketizationMode: '1',
 
     // Scope control (all local/remote & audio/video flows)
@@ -34,31 +34,32 @@
     applyOutboundVideo: true,
     applyOutboundAudio: true,
 
-    // High-Motion Gameplay Framerate-First Targets
-    videoWidth: 1280,
-    videoHeight: 720,
-    videoFps: 60,
-    videoContentHint: 'motion',
+    // 1080p30 Gameplay Framerate-First Targets
+    videoWidth: 1920,
+    videoHeight: 1080,
+    videoFps: 30,
+    videoContentHint: 'motion', // Prioritizes smooth motion & frame cadence over static detail
     scaleResolutionDownBy: 1,
     degradationPreference: 'maintain-framerate',
-    videoMaxBitrateBps: 25_000_000,
-    videoMaxBitrateKbps: 25_000,
-    videoStartBitrateKbps: 12_000,
-    videoMinBitrateKbps: 6_000,
-    h264MaxMbps: 245_000,
-    h264MaxFs: 8_160,
+    networkPriority: 'high',
+    videoMaxBitrateBps: 18_000_000,
+    videoMaxBitrateKbps: 18_000,
+    videoStartBitrateKbps: 10_000,
+    videoMinBitrateKbps: 5_000,
+    h264MaxMbps: 245_000, // Macroblocks/sec headroom for 1080p30+ high-motion frames
+    h264MaxFs: 8_160, // 1920x1080 = 8,160 macroblocks (120 * 68)
     enforceInitialTrackConstraints: true,
     reapplySenderGuardMs: 1_500,
 
-    // Fallback (keeps framerate priority first)
-    enableLowFps720pFallback: false,
+    // Fallback (keeps 1080p30 framerate priority without reloading connection)
+    enableLowFpsFallback: false,
     lowFpsThreshold: 20,
-    fallbackVideoWidth: 1280,
-    fallbackVideoHeight: 720,
-    fallbackVideoFps: 60,
+    fallbackVideoWidth: 1920,
+    fallbackVideoHeight: 1080,
+    fallbackVideoFps: 30,
     fallbackScaleResolutionDownBy: 1,
-    fallbackVideoMaxBitrateBps: 18_000_000,
-    fallbackVideoMaxBitrateKbps: 18_000,
+    fallbackVideoMaxBitrateBps: 14_000_000,
+    fallbackVideoMaxBitrateKbps: 14_000,
 
     // Opus Audio Targets (48 kHz, stereo, CBR, no DTX, 510 kbps)
     opusCodecName: 'opus',
@@ -263,7 +264,7 @@
     }
   };
 
-  // --- SDP Parsing, Strict Codec Lock & fmtp / Bandwidth ---
+  // --- Dynamic SDP Payload Discovery, Strict Codec Lock & fmtp / Bandwidth ---
 
   const splitSdpSections = (sdp) => {
     const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
@@ -402,7 +403,7 @@
   };
 
   const replaceSectionFmtp = (lines, payloadTypes, entries) => {
-    if (payloadTypes.size === 0) return lines;
+    if (!payloadTypes || payloadTypes.size === 0) return lines;
     const seenPts = new Set();
     const updated = lines.map((line) => {
       const m = line.match(/^a=fmtp:(\d+)\s+/);
@@ -460,8 +461,8 @@
       if (CFG.forceOpusOnlyAudio) {
         lines = filterMediaSectionToCodecs(lines, [CFG.opusCodecName], false);
       }
-      if (CFG.applyOpusFmtp) {
-        const opusPts = findCodecPayloadTypes(lines, CFG.opusCodecName);
+      const opusPts = findCodecPayloadTypes(lines, CFG.opusCodecName);
+      if (CFG.applyOpusFmtp && opusPts.size > 0) {
         lines = replaceSectionFmtp(lines, opusPts, [
           ['maxaveragebitrate', CFG.audioMaxBitrateBps],
           ['maxplaybackrate', CFG.opusSampleRateIdeal],
@@ -487,13 +488,10 @@
 
       const maxKbps = useFallbackVideo ? CFG.fallbackVideoMaxBitrateKbps : CFG.videoMaxBitrateKbps;
       const maxBps = useFallbackVideo ? CFG.fallbackVideoMaxBitrateBps : CFG.videoMaxBitrateBps;
-
       const h264Pts = findCodecPayloadTypes(lines, 'H264');
-      const targetFmtpPts = CFG.applyH264Fmtp && h264Pts.size > 0 ? h264Pts : null;
 
-      if (CFG.applyVideoFmtp) {
-        const videoPts = targetFmtpPts ?? findCodecPayloadTypes(lines, 'H264');
-        lines = replaceSectionFmtp(lines, videoPts, [
+      if (CFG.applyVideoFmtp && h264Pts.size > 0) {
+        lines = replaceSectionFmtp(lines, h264Pts, [
           ['x-google-start-bitrate', CFG.videoStartBitrateKbps],
           ['x-google-max-bitrate', maxKbps],
           ['x-google-min-bitrate', CFG.videoMinBitrateKbps],
@@ -555,7 +553,40 @@
     }
   };
 
-  // --- Sender Encoding & Framerate-Priority Guard ---
+  // --- Dynamic Codec & Encoder Parameter Enforcement ---
+
+  const lockSenderCodecPreferences = (pc, kind) => {
+    if (!pc || typeof pc.getTransceivers !== 'function') return;
+    if (typeof RTCRtpSender?.getCapabilities !== 'function') return;
+
+    try {
+      const caps = RTCRtpSender.getCapabilities(kind);
+      if (!caps?.codecs?.length) return;
+
+      const wantedMime =
+        kind === 'video' ? 'video/H264' : `audio/${CFG.opusCodecName.toLowerCase()}`;
+      const matchedCodecs = caps.codecs.filter((c) => {
+        const mime = (c.mimeType || '').toLowerCase();
+        if (kind === 'video') {
+          return mime === wantedMime.toLowerCase();
+        }
+        return mime === `audio/${CFG.opusCodecName.toLowerCase()}`;
+      });
+
+      if (!matchedCodecs.length) return;
+
+      for (const transceiver of pc.getTransceivers()) {
+        if (transceiver?.sender?.track?.kind !== kind && transceiver?.receiver?.track?.kind !== kind) {
+          continue;
+        }
+        if (typeof transceiver.setCodecPreferences === 'function') {
+          transceiver.setCodecPreferences(matchedCodecs);
+        }
+      }
+    } catch (err) {
+      logWarn(`setCodecPreferences (${kind}) warning:`, err);
+    }
+  };
 
   const applySenderParams = async (pc, sender) => {
     const track = sender?.track;
@@ -575,6 +606,8 @@
     if (kind === 'video' && CFG.requireScreenShareForOverrides && !isScreenShareTrack(track)) {
       return;
     }
+
+    lockSenderCodecPreferences(pc, kind);
 
     if (kind === 'video') {
       applyContentHint(track);
@@ -604,6 +637,9 @@
 
       nextParams.encodings = params.encodings.map((enc) => {
         const copy = { ...enc };
+        if (CFG.networkPriority) {
+          copy.networkPriority = CFG.networkPriority;
+        }
         if (kind === 'video') {
           copy.scaleResolutionDownBy = scale;
           copy.maxFramerate = fps;
@@ -644,7 +680,7 @@
   };
 
   const maybeOneShotFramerateFallback = async (pc) => {
-    if (!CFG.enableLowFps720pFallback || peerFallbackDone.get(pc)) return;
+    if (!CFG.enableLowFpsFallback || peerFallbackDone.get(pc)) return;
     if (typeof pc?.getStats !== 'function') return;
 
     const videoSender = (pc.getSenders?.() ?? []).find(
@@ -689,6 +725,18 @@
     const origSetLocal = pc.setLocalDescription?.bind(pc);
     const origSetRemote = pc.setRemoteDescription?.bind(pc);
     const origAddTrack = pc.addTrack?.bind(pc);
+    const origAddTransceiver = pc.addTransceiver?.bind(pc);
+
+    if (origAddTransceiver) {
+      pc.addTransceiver = (trackOrKind, init) => {
+        const transceiver = origAddTransceiver(trackOrKind, init);
+        const kind = typeof trackOrKind === 'string' ? trackOrKind : trackOrKind?.kind;
+        if (kind === 'video' || kind === 'audio') {
+          lockSenderCodecPreferences(pc, kind);
+        }
+        return transceiver;
+      };
+    }
 
     if (origSetLocal) {
       pc.setLocalDescription = (desc) =>
