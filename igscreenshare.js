@@ -46,7 +46,7 @@
     // 1080p60 Uncapped Max Image Quality & Framerate Targets
     videoWidth: 1920,
     videoHeight: 1080,
-    videoFps: 60,
+    videoFps: 30,
     videoContentHint: 'motion',
     scaleResolutionDownBy: 1,
     degradationPreference: 'maintain-framerate',
