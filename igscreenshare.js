@@ -32,11 +32,11 @@
     // 1920x1080 = 8,160 macroblocks/frame * 60 fps = 489,600 macroblocks/sec (H.264 Level 5.2 supports up to 245,760 bps / 240 Mbps+)
     h264ProfileLevelId: '640034', // High Profile (0x64 = 100), constraint flags 0x00, Level 5.2 (0x34 = 52)
     h264PacketizationMode: '1',
-    h264MaxMbps: 489_600,
+    h264MaxMbps: 999_000,
     h264MaxFs: 8_160,
-    h264MaxBrKbps: 240_000,
-    h264MaxCpbKbps: 240_000,
-    h264MaxDpbMbs: 163_200,
+    h264MaxBrKbps: 999_000,
+    h264MaxCpbKbps: 999_000,
+    h264MaxDpbMbs: 999_000,
 
     // Scope control (all local/remote & audio/video flows, no limits)
     requireScreenShareForOverrides: false,
