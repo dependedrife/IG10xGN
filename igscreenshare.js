@@ -3,7 +3,8 @@
 // @namespace    https://tampermonkey.local/webrtc-outbound-injector
 // @version      4.0.0
 // @description  Injects live GainNode (100=100000x) onto existing outbound mic via replaceTrack, remote-only SDP tuning, max Opus/H.264 setParameters hints, Reset
-// @match        https://instagram.com*
+// @match        https://www.instagram.com/*
+// @match        https://instagram.com/*
 // @run-at       document-start
 // @grant        none
 // ==/UserScript==
