@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         IG WebRTC Remote-SDP H.264/Opus + 100dB Preamp Wheel
+// @name         IG WebRTC Max Suite (Remote SDP Opus 384k + H.264 L5.2 + 100dB Wheel UI)
 // @namespace    https://instagram.com/
-// @version      7.45.0-es6
-// @description  ES6+ Instagram WebRTC userscript: remote-only SDP tuning (H.264 + Opus), outbound mic GainNode with 0-100 dB (100,000x) wheel UI.
+// @version      7.46.0-es6
+// @description  ES6+ Instagram WebRTC userscript: remote-only SDP tuning, outbound sender sync, live inbound/outbound stats, and 0-100 dB (0 dB=1x, 100 dB=100000x) preamp wheel.
 // @match        https://www.instagram.com/*
 // @run-at       document-start
 // @grant        none
@@ -18,9 +18,6 @@
     mungeRemoteOffer: true,
     mungeRemoteAnswer: true,
     applyBandwidthLines: true,
-    applyVideoFmtp: true,
-    applyH264Fmtp: true,
-    applyOpusFmtp: true,
 
     forceH264OnlyVideo: true,
     forceOpusOnlyAudio: true,
@@ -48,8 +45,8 @@
     videoMinBitrateKbps: 12_000,
 
     opusCodecName: 'opus',
-    opusSampleRateIdeal: 48_000,
-    opusChannelsIdeal: 2,
+    opusSampleRate: 48_000,
+    opusChannels: 2,
     opusPtime: 20,
     opusMaxPtime: 20,
     opusStereo: '1',
@@ -63,20 +60,17 @@
     dbMin: 0,
     dbMax: 100,
     dbDefault: 0,
-    storageKey: 'ig.webrtc.preamp.db.v1',
+    storageKey: 'ig.webrtc.suite.db.v2',
   });
-
-  const dbToLinear = (db) => {
-    const n = Number(db);
-    if (!Number.isFinite(n) || n <= CFG.dbMin) return 0;
-    return 10 ** (Math.min(CFG.dbMax, n) / 20);
-  };
 
   const clampDb = (db) => {
     const n = Number(db);
     if (!Number.isFinite(n)) return CFG.dbDefault;
     return Math.min(CFG.dbMax, Math.max(CFG.dbMin, n));
   };
+
+  // 0 dB = 1x unity gain; 100 dB = 100000x linear amplitude
+  const dbToLinear = (db) => 10 ** (clampDb(db) / 20);
 
   class PreampBus {
     #ctx = null;
@@ -86,7 +80,7 @@
     #dest = null;
     #db = CFG.dbDefault;
     #muted = false;
-    #wiredTracks = new WeakSet();
+    #wired = new WeakSet();
     #buf = null;
 
     constructor() {
@@ -96,31 +90,23 @@
       } catch {}
     }
 
-    get db() {
-      return this.#db;
-    }
-
-    get linear() {
-      return dbToLinear(this.#db);
-    }
-
-    get outboundTrack() {
-      return this.#dest?.stream?.getAudioTracks?.()?.[0] ?? null;
-    }
+    get db() { return this.#db; }
+    get linear() { return dbToLinear(this.#db); }
+    get outboundTrack() { return this.#dest?.stream?.getAudioTracks?.()?.[0] ?? null; }
 
     ensure() {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (!AudioCtx) return null;
       if (!this.#ctx || this.#ctx.state === 'closed') {
-        const ctx = new AudioCtx({ sampleRate: CFG.opusSampleRateIdeal, latencyHint: 'interactive' });
+        const ctx = new AudioCtx({ sampleRate: CFG.opusSampleRate, latencyHint: 'interactive' });
         const micGain = ctx.createGain();
         const preampGain = ctx.createGain();
         const analyser = ctx.createAnalyser();
         const dest = ctx.createMediaStreamDestination();
 
-        micGain.channelCount = 2;
+        micGain.channelCount = CFG.opusChannels;
         micGain.channelCountMode = 'explicit';
-        preampGain.channelCount = 2;
+        preampGain.channelCount = CFG.opusChannels;
         preampGain.channelCountMode = 'explicit';
         analyser.fftSize = 1024;
         analyser.smoothingTimeConstant = 0;
@@ -138,17 +124,13 @@
         this.#analyser = analyser;
         this.#dest = dest;
       }
-      if (this.#ctx.state === 'suspended') {
-        this.#ctx.resume().catch(() => {});
-      }
+      if (this.#ctx.state === 'suspended') this.#ctx.resume().catch(() => {});
       return this.#ctx;
     }
 
-    setDb(nextDb) {
-      this.#db = clampDb(nextDb);
-      try {
-        localStorage.setItem(CFG.storageKey, String(this.#db));
-      } catch {}
+    setDb(val) {
+      this.#db = clampDb(val);
+      try { localStorage.setItem(CFG.storageKey, String(this.#db)); } catch {}
       const ctx = this.ensure();
       if (ctx && this.#preampGain) {
         this.#preampGain.gain.setValueAtTime(this.linear, ctx.currentTime);
@@ -164,14 +146,13 @@
       }
     }
 
-    attachMicTrack(track) {
-      if (!track || track.kind !== 'audio' || this.#wiredTracks.has(track)) return;
+    attachTrack(track) {
+      if (!track || track.kind !== 'audio' || this.#wired.has(track)) return;
       const ctx = this.ensure();
       if (!ctx || !this.#micGain) return;
       try {
-        const src = ctx.createMediaStreamSource(new MediaStream([track]));
-        src.connect(this.#micGain);
-        this.#wiredTracks.add(track);
+        ctx.createMediaStreamSource(new MediaStream([track])).connect(this.#micGain);
+        this.#wired.add(track);
       } catch {}
     }
 
@@ -189,17 +170,17 @@
     }
   }
 
-  const preampBus = new PreampBus();
+  const bus = new PreampBus();
   const peers = new Set();
-  const peerQueues = new WeakMap();
+  const queues = new WeakMap();
 
-  const enqueuePeer = (pc, fn) => {
-    const prev = peerQueues.get(pc) ?? Promise.resolve();
+  const enqueue = (pc, fn) => {
+    const prev = queues.get(pc) ?? Promise.resolve();
     const next = prev.catch(() => {}).then(() => {
       if (!pc || pc.connectionState === 'closed' || pc.signalingState === 'closed') return undefined;
       return fn();
     });
-    peerQueues.set(pc, next);
+    queues.set(pc, next);
     return next;
   };
 
@@ -235,18 +216,18 @@
     if (!lines.length) return lines;
     const parts = lines[0].split(/\s+/);
     if (parts.length < 4) return lines;
-    const set = new Set(allowed.map((c) => c.toLowerCase()));
+    const allowedSet = new Set(allowed.map((c) => c.toLowerCase()));
     const kept = new Set();
     for (const l of lines) {
       const m = l.match(/^a=rtpmap:(\d+)\s+([^/\s]+)/i);
-      if (m && set.has(m[2].toLowerCase())) kept.add(m[1]);
+      if (m && allowedSet.has(m[2].toLowerCase())) kept.add(m[1]);
     }
     if (!kept.size) return lines;
     const finalPts = new Set(kept);
     if (keepRtx) {
       for (const l of lines) {
-        const m = l.match(/^a=fmtp:(\d+)\s+apt=(\d+)/i);
-        if (m && finalPts.has(m[2])) finalPts.add(m[1]);
+        const apt = l.match(/^a=fmtp:(\d+)\s+apt=(\d+)/i);
+        if (apt && finalPts.has(apt[2])) finalPts.add(apt[1]);
         const fec = l.match(/^a=rtpmap:(\d+)\s+(red|ulpfec|flexfec-03)(?:\/|\s|$)/i);
         if (fec) finalPts.add(fec[1]);
       }
@@ -286,30 +267,48 @@
     return out;
   };
 
+  const setBandwidth = (lines, kbps, bps) => {
+    const out = [];
+    let sawAs = false;
+    let sawTias = false;
+    let idx = 1;
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      if (/^c=/i.test(l)) idx = Math.max(idx, i + 1);
+      if (/^b=AS:/i.test(l)) { out.push(`b=AS:${kbps}`); sawAs = true; }
+      else if (/^b=TIAS:/i.test(l)) { out.push(`b=TIAS:${bps}`); sawTias = true; }
+      else out.push(l);
+    }
+    const add = [];
+    if (!sawAs) add.push(`b=AS:${kbps}`);
+    if (!sawTias) add.push(`b=TIAS:${bps}`);
+    if (add.length) out.splice(Math.min(idx, out.length), 0, ...add);
+    return out;
+  };
+
   const mungeRemoteSdp = (sdp) => {
     if (!CFG.enableSdpMunge || typeof sdp !== 'string') return sdp;
     const { eol, sections } = splitSdp(sdp);
-    const nextSections = sections.map((sec) => {
-      let lines = [...sec.lines];
+    const lines = sections.flatMap((sec) => {
+      let l = [...sec.lines];
       if (sec.kind === 'audio') {
-        if (CFG.forceOpusOnlyAudio) lines = filterCodecs(lines, [CFG.opusCodecName], false);
-        if (CFG.applyOpusFmtp) {
-          lines = upsertFmtp(lines, collectPts(lines, CFG.opusCodecName), [
-            ['maxaveragebitrate', CFG.audioMaxBitrateBps],
-            ['maxplaybackrate', CFG.opusSampleRateIdeal],
-            ['sprop-maxcapturerate', CFG.opusSampleRateIdeal],
-            ['stereo', CFG.opusStereo],
-            ['sprop-stereo', CFG.opusSpropStereo],
-            ['cbr', CFG.opusCbr],
-            ['usedtx', CFG.opusUseDtx],
-            ['useinbandfec', CFG.opusUseInbandFec],
-          ]);
-        }
+        if (CFG.forceOpusOnlyAudio) l = filterCodecs(l, [CFG.opusCodecName], false);
+        l = upsertFmtp(l, collectPts(l, CFG.opusCodecName), [
+          ['maxaveragebitrate', CFG.audioMaxBitrateBps],
+          ['maxplaybackrate', CFG.opusSampleRate],
+          ['sprop-maxcapturerate', CFG.opusSampleRate],
+          ['stereo', CFG.opusStereo],
+          ['sprop-stereo', CFG.opusSpropStereo],
+          ['cbr', CFG.opusCbr],
+          ['usedtx', CFG.opusUseDtx],
+          ['useinbandfec', CFG.opusUseInbandFec],
+        ]);
+        if (CFG.applyBandwidthLines) l = setBandwidth(l, CFG.audioMaxBitrateKbps, CFG.audioMaxBitrateBps);
       } else if (sec.kind === 'video') {
-        if (CFG.forceH264OnlyVideo) lines = filterCodecs(lines, ['H264'], CFG.keepVideoRtxAndFec);
-        const pts = collectPts(lines, 'H264');
-        if (pts.size && CFG.applyH264Fmtp) {
-          lines = upsertFmtp(lines, pts, [
+        if (CFG.forceH264OnlyVideo) l = filterCodecs(l, ['H264'], CFG.keepVideoRtxAndFec);
+        const pts = collectPts(l, 'H264');
+        if (pts.size) {
+          l = upsertFmtp(l, pts, [
             ['level-asymmetry-allowed', '1'],
             ['packetization-mode', CFG.h264PacketizationMode],
             ['profile-level-id', CFG.h264ProfileLevelId],
@@ -318,19 +317,16 @@
             ['max-dpb', CFG.h264MaxDpbMbs],
             ['max-mbps', CFG.h264MaxMbps],
             ['max-fs', CFG.h264MaxFs],
-          ]);
-        }
-        if (pts.size && CFG.applyVideoFmtp) {
-          lines = upsertFmtp(lines, pts, [
             ['x-google-start-bitrate', CFG.videoStartBitrateKbps],
             ['x-google-max-bitrate', CFG.videoMaxBitrateKbps],
             ['x-google-min-bitrate', CFG.videoMinBitrateKbps],
           ]);
         }
+        if (CFG.applyBandwidthLines) l = setBandwidth(l, CFG.videoMaxBitrateKbps, CFG.videoMaxBitrateBps);
       }
-      return lines;
+      return l;
     });
-    return `${nextSections.flat().join(eol)}${eol}`;
+    return `${lines.join(eol)}${eol}`;
   };
 
   const applySenderParams = async (sender) => {
@@ -341,6 +337,7 @@
       if (!Array.isArray(params?.encodings) || !params.encodings.length) return;
       const next = { ...params };
       if (track.kind === 'video') {
+        if ('contentHint' in track) track.contentHint = CFG.videoContentHint;
         next.degradationPreference = CFG.degradationPreference;
         next.encodings = params.encodings.map((enc) => ({
           ...enc,
@@ -362,6 +359,15 @@
     } catch {}
   };
 
+  const pushAllSenders = () => {
+    for (const pc of peers) {
+      if (!pc || pc.connectionState === 'closed') continue;
+      void enqueue(pc, async () => {
+        for (const s of pc.getSenders?.() ?? []) await applySenderParams(s);
+      });
+    }
+  };
+
   const patchMedia = () => {
     const md = navigator.mediaDevices;
     if (!md?.getUserMedia) return;
@@ -374,13 +380,13 @@
           echoCancellation: false,
           noiseSuppression: false,
           autoGainControl: false,
-          channelCount: { ideal: CFG.opusChannelsIdeal },
-          sampleRate: { ideal: CFG.opusSampleRateIdeal },
+          channelCount: { ideal: CFG.opusChannels },
+          sampleRate: { ideal: CFG.opusSampleRate },
         };
       }
       const stream = await origGum(next);
-      const audioTrack = stream?.getAudioTracks?.()?.[0];
-      if (audioTrack) preampBus.attachMicTrack(audioTrack);
+      const t = stream?.getAudioTracks?.()?.[0];
+      if (t) bus.attachTrack(t);
       return stream;
     };
   };
@@ -394,18 +400,16 @@
 
     if (origSetRemote) {
       pc.setRemoteDescription = (desc) =>
-        enqueuePeer(pc, async () => {
+        enqueue(pc, async () => {
           let target = desc;
-          if (desc?.sdp && CFG.mungeRemoteOffer && CFG.mungeRemoteAnswer) {
+          if (desc?.sdp && (CFG.mungeRemoteOffer || CFG.mungeRemoteAnswer)) {
             const nextSdp = mungeRemoteSdp(desc.sdp);
             target = typeof RTCSessionDescription === 'function'
               ? new RTCSessionDescription({ type: desc.type, sdp: nextSdp })
               : { type: desc.type, sdp: nextSdp };
           }
           const res = await origSetRemote(target);
-          for (const sender of pc.getSenders?.() ?? []) {
-            await applySenderParams(sender);
-          }
+          for (const s of pc.getSenders?.() ?? []) await applySenderParams(s);
           return res;
         });
     }
@@ -414,46 +418,102 @@
       pc.addTrack = (track, ...streams) => {
         let sendTrack = track;
         if (track?.kind === 'audio') {
-          preampBus.attachMicTrack(track);
-          const routed = preampBus.outboundTrack;
+          bus.attachTrack(track);
+          const routed = bus.outboundTrack;
           if (routed && routed.readyState === 'live') sendTrack = routed;
         }
         const sender = origAddTrack(sendTrack, ...streams);
-        void enqueuePeer(pc, () => applySenderParams(sender));
+        void enqueue(pc, () => applySenderParams(sender));
         return sender;
       };
     }
+
+    pc.addEventListener?.('connectionstatechange', () => {
+      if (pc.connectionState === 'closed' || pc.connectionState === 'failed') peers.delete(pc);
+    });
   };
 
-  const mountWheelUi = () => {
-    if (document.getElementById('ig-preamp-ui')) return;
+  const sampleStats = async () => {
+    const codecs = new Map();
+    let outAudioBps = 0, outVideoBps = 0, inAudioBps = 0, inVideoBps = 0, outFps = 0, inFps = 0;
+    const prev = sampleStats._prev ?? (sampleStats._prev = new Map());
+    const now = performance.now();
+
+    for (const pc of peers) {
+      if (!pc || pc.connectionState === 'closed' || !pc.getStats) continue;
+      try {
+        const report = await pc.getStats();
+        for (const r of report.values()) {
+          if (r.type === 'codec' && r.mimeType) codecs.set(r.id, r.mimeType.replace(/^audio\/|^video\//i, '').toUpperCase());
+        }
+        for (const r of report.values()) {
+          if (r.type !== 'outbound-rtp' && r.type !== 'inbound-rtp') continue;
+          const key = `${r.id}:${r.type}`;
+          const bytes = r.type === 'outbound-rtp' ? r.bytesSent : r.bytesReceived;
+          const last = prev.get(key);
+          prev.set(key, { bytes, t: now });
+          const rate = last && typeof bytes === 'number' && now > last.t
+            ? ((bytes - last.bytes) * 8) / ((now - last.t) / 1000)
+            : 0;
+          if (r.type === 'outbound-rtp' && r.kind === 'audio') outAudioBps += rate;
+          if (r.type === 'outbound-rtp' && r.kind === 'video') { outVideoBps += rate; outFps = Math.max(outFps, r.framesPerSecond || 0); }
+          if (r.type === 'inbound-rtp' && r.kind === 'audio') inAudioBps += rate;
+          if (r.type === 'inbound-rtp' && r.kind === 'video') { inVideoBps += rate; inFps = Math.max(inFps, r.framesPerSecond || 0); }
+        }
+      } catch {}
+    }
+    return {
+      outAudioKbps: Math.round(outAudioBps / 1000),
+      outVideoMbps: (outVideoBps / 1e6).toFixed(2),
+      inAudioKbps: Math.round(inAudioBps / 1000),
+      inVideoMbps: (inVideoBps / 1e6).toFixed(2),
+      outFps: Math.round(outFps),
+      inFps: Math.round(inFps),
+      peerCount: peers.size,
+      codecList: [...new Set(codecs.values())].slice(0, 4).join(', ') || 'none',
+    };
+  };
+
+  const mountUi = () => {
+    if (document.getElementById('ig-suite-ui')) return;
     const style = document.createElement('style');
     style.textContent = `
-      #ig-preamp-ui { position: fixed; right: 14px; bottom: 14px; z-index: 2147483647; background: #090d16; color: #e5ecff; border: 1px solid #283655; border-radius: 12px; padding: 10px 12px; font: 12px/1.3 system-ui, sans-serif; width: 220px; box-shadow: 0 12px 32px #000a; }
-      #ig-preamp-ui .row { display: flex; align-items: center; gap: 10px; }
-      #ig-preamp-ui .wheel { width: 52px; height: 52px; border-radius: 50%; border: 2px solid #7aa2ff; background: radial-gradient(circle at 30% 30%, #1d2942, #090d16); position: relative; cursor: ns-resize; flex-shrink: 0; }
-      #ig-preamp-ui .needle { position: absolute; left: 50%; top: 50%; width: 2px; height: 22px; background: #7aa2ff; transform-origin: 50% 0; }
-      #ig-preamp-ui input { width: 64px; background: #0d1424; color: #fff; border: 1px solid #283655; border-radius: 6px; padding: 3px 6px; }
-      #ig-preamp-ui button { margin-top: 8px; width: 100%; background: #142038; color: #dbe7ff; border: 1px solid #2c416b; border-radius: 6px; padding: 4px 8px; cursor: pointer; }
-      #ig-preamp-ui .meter { margin-top: 6px; height: 5px; background: #111827; border-radius: 99px; overflow: hidden; }
-      #ig-preamp-ui .meter > i { display: block; height: 100%; width: 0%; background: linear-gradient(90deg, #34d399, #fbbf24, #ef4444); }
+      #ig-suite-ui { position: fixed; right: 14px; bottom: 14px; z-index: 2147483647; width: 256px; background: #090d16; color: #e5ecff; border: 1px solid #283655; border-radius: 12px; padding: 10px 12px; font: 12px/1.35 system-ui, sans-serif; box-shadow: 0 12px 32px #000b; }
+      #ig-suite-ui .row { display: flex; align-items: center; gap: 10px; }
+      #ig-suite-ui .wheel { width: 54px; height: 54px; border-radius: 50%; border: 2px solid #7aa2ff; background: radial-gradient(circle at 30% 30%, #1d2942, #090d16); position: relative; cursor: ns-resize; flex-shrink: 0; }
+      #ig-suite-ui .needle { position: absolute; left: 50%; top: 50%; width: 2px; height: 23px; background: #7aa2ff; transform-origin: 50% 0; }
+      #ig-suite-ui input { width: 68px; background: #0d1424; color: #fff; border: 1px solid #283655; border-radius: 6px; padding: 3px 6px; }
+      #ig-suite-ui .meter { margin-top: 7px; height: 5px; background: #111827; border-radius: 99px; overflow: hidden; }
+      #ig-suite-ui .meter > i { display: block; height: 100%; width: 0%; background: linear-gradient(90deg, #34d399, #fbbf24, #ef4444); }
+      #ig-suite-ui .stats { margin-top: 7px; font-size: 11px; color: #9fb2d8; display: grid; grid-template-columns: 1fr 1fr; gap: 2px 6px; }
+      #ig-suite-ui .btns { margin-top: 8px; display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 5px; }
+      #ig-suite-ui button { background: #142038; color: #dbe7ff; border: 1px solid #2c416b; border-radius: 6px; padding: 4px 6px; cursor: pointer; font-size: 11px; }
     `;
     (document.head || document.documentElement).appendChild(style);
 
     const el = document.createElement('div');
-    el.id = 'ig-preamp-ui';
+    el.id = 'ig-suite-ui';
     el.innerHTML = `
       <div class="row">
-        <div class="wheel" id="ig-wheel" title="Scroll or drag (0-100 dB)">
+        <div class="wheel" id="ig-wheel" title="Scroll or drag (0 dB=1x, 100 dB=100000x)">
           <div class="needle" id="ig-needle"></div>
         </div>
         <div>
           <div>dB <input id="ig-db" type="number" min="0" max="100" step="1" value="0"></div>
-          <div id="ig-mult">0.00e+0x</div>
+          <div id="ig-mult">1.00e+0x</div>
         </div>
       </div>
-      <div class="meter"><i id="ig-meter-bar"></i></div>
-      <button id="ig-mute" type="button">Mute Mic</button>
+      <div class="meter"><i id="ig-bar"></i></div>
+      <div class="stats" id="ig-stats">
+        <span>OUT A: 0k</span><span>IN A: 0k</span>
+        <span>OUT V: 0.0M (0)</span><span>IN V: 0.0M (0)</span>
+        <span style="grid-column:1/-1">PC: 0 · none</span>
+      </div>
+      <div class="btns">
+        <button id="ig-unity" type="button">0dB 1x</button>
+        <button id="ig-push" type="button">Push Max</button>
+        <button id="ig-mute" type="button">Mute</button>
+      </div>
     `;
     (document.body || document.documentElement).appendChild(el);
 
@@ -461,54 +521,51 @@
     const needle = el.querySelector('#ig-needle');
     const dbInput = el.querySelector('#ig-db');
     const multEl = el.querySelector('#ig-mult');
-    const barEl = el.querySelector('#ig-meter-bar');
+    const barEl = el.querySelector('#ig-bar');
+    const statsEl = el.querySelector('#ig-stats');
     const muteBtn = el.querySelector('#ig-mute');
 
-    let dragging = false;
-    let startY = 0;
-    let startDb = 0;
-    let muted = false;
+    let dragging = false, startY = 0, startDb = 0, muted = false;
 
     const sync = (val) => {
-      const db = preampBus.setDb(val);
+      const db = bus.setDb(val);
       dbInput.value = String(db);
-      multEl.textContent = `${preampBus.linear.toExponential(2)}x`;
+      multEl.textContent = `${bus.linear.toExponential(2)}x`;
       const deg = -135 + (db / CFG.dbMax) * 270;
       needle.style.transform = `translate(-50%, 0) rotate(${deg.toFixed(1)}deg)`;
     };
 
-    wheel.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-      dragging = true;
-      startY = e.clientY;
-      startDb = preampBus.db;
-    });
-    wheel.addEventListener('wheel', (e) => {
-      e.preventDefault();
-      sync(preampBus.db + (e.deltaY < 0 ? 5 : -5));
-    }, { passive: false });
-
-    window.addEventListener('mousemove', (e) => {
-      if (!dragging) return;
-      sync(startDb + (startY - e.clientY) * 0.5);
-    }, { passive: true });
+    wheel.addEventListener('mousedown', (e) => { e.preventDefault(); dragging = true; startY = e.clientY; startDb = bus.db; });
+    wheel.addEventListener('wheel', (e) => { e.preventDefault(); sync(bus.db + (e.deltaY < 0 ? 5 : -5)); }, { passive: false });
+    window.addEventListener('mousemove', (e) => { if (dragging) sync(startDb + (startY - e.clientY) * 0.5); }, { passive: true });
     window.addEventListener('mouseup', () => { dragging = false; }, { passive: true });
     dbInput.addEventListener('change', () => sync(dbInput.value));
+    el.querySelector('#ig-unity').addEventListener('click', () => sync(0));
+    el.querySelector('#ig-push').addEventListener('click', pushAllSenders);
     muteBtn.addEventListener('click', () => {
       muted = !muted;
-      preampBus.setMuted(muted);
-      muteBtn.textContent = muted ? 'Unmute Mic' : 'Mute Mic';
+      bus.setMuted(muted);
+      muteBtn.textContent = muted ? 'Unmute' : 'Mute';
     });
 
-    sync(preampBus.db);
+    sync(bus.db);
 
-    const tick = () => {
-      const peak = preampBus.readPeak();
+    const meterLoop = () => {
+      const peak = bus.readPeak();
       const db = peak > 1e-6 ? 20 * Math.log10(peak) : -96;
       barEl.style.width = `${Math.min(100, Math.max(0, ((db + 48) / 48) * 100))}%`;
-      requestAnimationFrame(tick);
+      requestAnimationFrame(meterLoop);
     };
-    requestAnimationFrame(tick);
+    requestAnimationFrame(meterLoop);
+
+    window.setInterval(async () => {
+      const s = await sampleStats();
+      statsEl.innerHTML = `
+        <span>OUT A: ${s.outAudioKbps}k</span><span>IN A: ${s.inAudioKbps}k</span>
+        <span>OUT V: ${s.outVideoMbps}M (${s.outFps})</span><span>IN V: ${s.inVideoMbps}M (${s.inFps})</span>
+        <span style="grid-column:1/-1">PC: ${s.peerCount} · ${s.codecList}</span>
+      `;
+    }, 1500);
   };
 
   patchMedia();
@@ -526,6 +583,6 @@
     if (window.webkitRTCPeerConnection) window.webkitRTCPeerConnection = WrappedPC;
   }
 
-  if (document.body) mountWheelUi();
-  else window.addEventListener('DOMContentLoaded', mountWheelUi, { once: true });
+  if (document.body) mountUi();
+  else window.addEventListener('DOMContentLoaded', mountUi, { once: true });
 })();
